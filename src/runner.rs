@@ -129,7 +129,7 @@ fn start_config(overrides: &MailConfigOverrides, used_legacy_scope_account: bool
         Err(err) => {
             init_tracing(None);
             warn_legacy_scope_account(used_legacy_scope_account);
-            execution::write_error(&err);
+            let _ = execution::write_error(&err);
             std::process::exit(i32::from(execution::exit_code::CONFIG));
         }
     };

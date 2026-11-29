@@ -33,7 +33,6 @@ lru = "0.19.0"
 scraper = "0.29.0"
 zip = { version = "9.1.2", default-features = false, features = ["deflate"] }
 quick-xml = { version = "0.42.0", features = ["serialize"] }
-csv = "1.4.0"
 lopdf = "0.46.0"
 clap = { version = "4.6.7", features = ["derive", "env"] }
 serde_yaml = "0.9"
