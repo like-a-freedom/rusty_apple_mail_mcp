@@ -2,6 +2,24 @@
 
 All notable changes to this project are documented in this file.
 
+## [1.15.0] - 2026-12-05
+
+### Added
+- Literal subject matching. `--subject-match literal` (CLI) and `subject_match: "literal"` (MCP) match the query as one exact substring, so brackets, `%`, `_` and `\` stay plain text. Literal mode needs a non-blank query and never falls back to token matching.
+- Opt-in exact counts. `--include-total` (CLI) and `include_total: true` (MCP) add `total_matches`, the exact number of matching index rows for the same Scope and Filters before pagination. Ordinary responses omit the field and run no `COUNT`.
+
+### Fixed
+- A stable Page order for tied receive times: rows now sort by `date_received DESC, ROWID DESC`, so an unchanged index pages the same way on every run.
+- `limit` outside 1–100, including `0`, is rejected as `bad_limit` instead of returning an ambiguous empty Page. A `next_offset` that would overflow `u32` is rejected at the Page boundary instead of failing on the next call.
+- Empty continuation guidance names the offset and closes the traversal instead of asking the caller to broaden a search that was never attempted. Guidance no longer probes the index for an address, so an address reachable only outside the Scope cannot change the advice.
+
+### Changed
+- The count and the Page are read inside one short deferred transaction, so a concurrent commit cannot make them describe different snapshots.
+- Modernized to the current stable toolchain (1.100): standard `assert_matches!`, inherent `str::from_utf8`, `array_windows`, `bool::toggle`, `if let` guards and `std::sync::LazyLock`; removed the unused `once_cell` and `csv` dependencies.
+- `Cargo.lock` is now tracked so a tag, the CI binary and a local build share one dependency set.
+
+[1.15.0]: https://github.com/like-a-freedom/rusty_apple_mail_mcp/compare/v1.14.0...v1.15.0
+
 ## [1.14.0] - 2026-11-12
 
 ### Added
