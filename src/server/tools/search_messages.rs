@@ -1439,4 +1439,146 @@ mod tests {
             "the two shapes must require the same fields"
         );
     }
+
+    #[tokio::test]
+    async fn search_options_with_a_custom_repo_count_uses_the_default_page_contract() {
+        // The production adapter overrides the page/count seam; the trait
+        // defaults must still return a correct pair for other repositories.
+        let (_temp, config) = make_test_config();
+        let (repo, repo_arc) = make_fake_repo();
+        for rowid in 1..=3 {
+            let msg = MessageRow {
+                rowid,
+                subject: Some("Counted Subject".to_string()),
+                sender: Some("sender@example.com".to_string()),
+                mailbox_url: Some("imap://test/INBOX".to_string()),
+                date_sent: Some(1000 + rowid),
+                date_received: Some(1000 + rowid),
+                message_id: None,
+                global_message_id: None,
+                message_id_header: None,
+            };
+            repo.messages.lock().unwrap().insert(rowid, msg);
+        }
+        let store = Arc::new(crate::mail::FakeAttachmentStore::default());
+
+        let input = SearchMessagesInput {
+            subject_query: Some("Counted".to_string()),
+            date_from: None,
+            date_to: None,
+            sender: None,
+            participant: None,
+            account: None,
+            mailbox: None,
+            limit: 2,
+            offset: 0,
+            include_body_preview: false,
+            include_total: true,
+            subject_match: SubjectMatch::Tokens,
+        };
+
+        let result = search_messages_with_options(&config, repo_arc, store, &test_locator(), input)
+            .await
+            .expect("counted search on the default page contract");
+
+        assert_eq!(result.total_matches, Some(3));
+        assert_eq!(result.messages.len(), 2);
+        assert!(result.has_more);
+    }
+
+    #[test]
+    fn legacy_response_constructors_keep_their_shape() {
+        let not_found = SearchMessagesResponse::not_found("no rows");
+        assert_eq!(not_found.outcome, ResponseOutcome::NotFound);
+        assert_eq!(not_found.guidance.as_deref(), Some("no rows"));
+        assert!(!not_found.has_more);
+        assert!(not_found.next_offset.is_none());
+        assert!(not_found.messages.is_empty());
+
+        let partial = SearchMessagesResponse::partial(Vec::new(), "more");
+        assert_eq!(partial.outcome, ResponseOutcome::Partial);
+        assert!(
+            !partial.has_more,
+            "an empty partial page has no continuation"
+        );
+
+        let success = SearchMessagesResponse::success(Vec::new(), true, Some(20));
+        assert_eq!(success.outcome, ResponseOutcome::Success);
+        assert!(success.has_more);
+        assert_eq!(success.next_offset, Some(20));
+    }
+
+    #[tokio::test]
+    async fn custom_repo_refuses_literal_without_an_override() {
+        let (_temp, config) = make_test_config();
+        let (_repo, repo_arc) = make_fake_repo();
+        let store = Arc::new(crate::mail::FakeAttachmentStore::default());
+
+        let params = SearchMessagesParams {
+            subject_query: Some("Marker".to_string()),
+            date_from: None,
+            date_to: None,
+            sender: None,
+            participant: None,
+            account: None,
+            mailbox: None,
+            limit: 20,
+            offset: 0,
+            include_body_preview: false,
+        };
+        let mut input = SearchMessagesInput::from(params);
+        input.subject_match = SubjectMatch::Literal;
+
+        let err = search_messages_with_options(&config, repo_arc, store, &test_locator(), input)
+            .await
+            .expect_err("the default repository cannot match literally");
+
+        assert!(matches!(err, MailMcpError::Validation(_)));
+        assert!(
+            err.to_string().contains("literal subject match"),
+            "the refusal must name the unsupported mode: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn search_messages_async_legacy_entry_point_still_works() {
+        // The released async entry point must keep returning the legacy shape.
+        let (_temp, config) = make_test_config();
+        let (repo, repo_arc) = make_fake_repo();
+        repo.messages.lock().unwrap().insert(
+            1,
+            MessageRow {
+                rowid: 1,
+                subject: Some("Legacy Subject".to_string()),
+                sender: Some("sender@example.com".to_string()),
+                mailbox_url: Some("imap://test/INBOX".to_string()),
+                date_sent: Some(1000),
+                date_received: Some(1000),
+                message_id: None,
+                global_message_id: None,
+                message_id_header: None,
+            },
+        );
+        let store = Arc::new(crate::mail::FakeAttachmentStore::default());
+        let params = SearchMessagesParams {
+            subject_query: Some("Legacy".to_string()),
+            date_from: None,
+            date_to: None,
+            sender: None,
+            participant: None,
+            account: None,
+            mailbox: None,
+            limit: 20,
+            offset: 0,
+            include_body_preview: false,
+        };
+
+        let response = search_messages_async(repo_arc, store, &config, &test_locator(), params)
+            .await
+            .expect("legacy async entry point");
+
+        assert_eq!(response.outcome, ResponseOutcome::Success);
+        assert_eq!(response.messages.len(), 1);
+        assert_eq!(response.messages[0].subject, "Legacy Subject");
+    }
 }

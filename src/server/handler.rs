@@ -704,6 +704,59 @@ mod tests {
             value.get("total_matches").is_none(),
             "an ordinary request must not carry a count: {value}"
         );
+
+        // A requested count is present as zero when nothing matches.
+        let mut args = Map::new();
+        args.insert("subject_query".to_string(), json!("No Such Subject"));
+        args.insert("include_total".to_string(), json!(true));
+        let result = server
+            .call_tool_by_name("search_messages", args)
+            .await
+            .expect("empty counted search");
+        let value = result.structured_content.expect("structured content");
+        assert_eq!(value["outcome"], json!("not_found"));
+        assert_eq!(value["total_matches"], json!(0));
+
+        // An offset past the end keeps the positive Corpus count.
+        let mut args = Map::new();
+        args.insert("subject_query".to_string(), json!("Count Marker"));
+        args.insert("limit".to_string(), json!(2));
+        args.insert("offset".to_string(), json!(4));
+        args.insert("include_total".to_string(), json!(true));
+        let result = server
+            .call_tool_by_name("search_messages", args)
+            .await
+            .expect("counted continuation");
+        let value = result.structured_content.expect("structured content");
+        assert_eq!(value["outcome"], json!("not_found"));
+        assert_eq!(value["total_matches"], json!(4));
+        assert_eq!(value["has_more"], json!(false));
+        assert!(
+            value["guidance"]
+                .as_str()
+                .is_some_and(|guidance| guidance.contains("offset")),
+            "the guidance must name the offset: {value}"
+        );
+    }
+
+    #[tokio::test]
+    async fn call_tool_by_name_search_messages_rejects_total_without_a_filter() {
+        let (_temp_dir, config) = create_temp_config();
+        let server = MailMcpServer::new(config).expect("server creation");
+
+        let mut args = Map::new();
+        args.insert("include_total".to_string(), json!(true));
+
+        let err = server
+            .call_tool_by_name("search_messages", args)
+            .await
+            .expect_err("a count request cannot stand in for a filter");
+
+        assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+        assert!(
+            err.message.contains("At least one filter"),
+            "the rejection must restate the filter rule: {err}"
+        );
     }
 
     /// Build a fixture whose index holds one in-Scope message, optionally also

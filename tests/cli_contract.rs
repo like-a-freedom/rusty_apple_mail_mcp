@@ -705,8 +705,9 @@ fn search_executes_the_documented_literal_recipe() {
 /// Seed a corpus that separates the Page size from the Corpus count.
 ///
 /// Three rows sit in `account-a` (two share one RFC `Message-ID`) and one sits
-/// in `account-b`, all matching `Count Marker`. Row IDs start at 301 so the
-/// expected order reads directly in the assertions.
+/// in `account-b`, all matching `Count Marker`. One more row answers the
+/// documented `invoice` recipe. Row IDs start at 301 so the expected order
+/// reads directly in the assertions.
 fn seed_counted_mail() -> (TempDir, String, String) {
     let (temp_dir, config) = make_test_config();
     {
@@ -731,11 +732,39 @@ fn seed_counted_mail() -> (TempDir, String, String) {
             .expect("seed global data");
             conn.execute(
                 "INSERT INTO messages (ROWID, subject, sender, mailbox, date_sent, date_received, message_id, global_message_id) \
-                 VALUES (?1, ?1, NULL, ?2, 700000000, 700000000, ?3, ?1)",
+                 VALUES (?1, ?1, NULL, ?2, 1678307200, 1678307200, ?3, ?1)",
                 rusqlite::params![rowid, mailbox, header],
             )
             .expect("seed message");
         }
+
+        // Give one row a sender and push another outside the tested date range.
+        conn.execute("UPDATE messages SET sender = 1 WHERE ROWID = 301", [])
+            .expect("assign sender");
+        conn.execute(
+            "UPDATE messages SET date_sent = 1778307200, date_received = 1778307200 WHERE ROWID = 304",
+            [],
+        )
+        .expect("move row outside the date range");
+
+        // One row answers the documented `--subject-query "invoice"` recipe.
+        conn.execute(
+            "INSERT INTO subjects (ROWID, subject) VALUES (305, 'Invoice')",
+            [],
+        )
+        .expect("seed invoice subject");
+        conn.execute(
+            "INSERT INTO message_global_data (ROWID, message_id, message_id_header) \
+             VALUES (305, 305, '<invoice@mail>')",
+            [],
+        )
+        .expect("seed invoice global data");
+        conn.execute(
+            "INSERT INTO messages (ROWID, subject, sender, mailbox, date_sent, date_received, message_id, global_message_id) \
+             VALUES (305, 305, NULL, 1, 1678307200, 1678307200, '<invoice@mail>', 305)",
+            [],
+        )
+        .expect("seed invoice message");
     }
     let mail_directory = config.mail_directory.display().to_string();
     let mail_version = config.mail_version.clone();
@@ -892,5 +921,118 @@ fn search_when_literal_and_total_then_the_count_uses_the_literal_predicate() {
         page["total_matches"].as_u64(),
         Some(1),
         "the count must use the same literal predicate as the Page: {page}"
+    );
+}
+
+#[test]
+fn search_when_total_and_date_filter_then_counts_the_same_eligibility() {
+    let (_temp_dir, mail_directory, mail_version) = seed_counted_mail();
+
+    let counted = run_search(
+        &mail_directory,
+        &mail_version,
+        &[
+            "--subject-query",
+            "Count Marker",
+            "--date-to",
+            "2024-01-01",
+            "--include-total",
+        ],
+    );
+    assert_eq!(
+        message_ids(&counted).len(),
+        3,
+        "the date Filter excludes the 1995 row: {counted}"
+    );
+    assert_eq!(
+        counted["total_matches"].as_u64(),
+        Some(3),
+        "the count applies the same date Filter as the Page: {counted}"
+    );
+}
+
+#[test]
+fn search_when_total_and_sender_filter_then_counts_the_same_eligibility() {
+    let (_temp_dir, mail_directory, mail_version) = seed_counted_mail();
+
+    let counted = run_search(
+        &mail_directory,
+        &mail_version,
+        &[
+            "--subject-query",
+            "Count Marker",
+            "--sender",
+            "alice@example.com",
+            "--include-total",
+        ],
+    );
+    assert_eq!(message_ids(&counted), ["301"]);
+    assert_eq!(
+        counted["total_matches"].as_u64(),
+        Some(1),
+        "the count applies the same sender Filter as the Page: {counted}"
+    );
+}
+
+#[test]
+fn search_executes_the_documented_total_recipe() {
+    let (_temp_dir, mail_directory, mail_version) = seed_counted_mail();
+
+    let recipes = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("skills/apple-mail-cli/references/cli-recipes.md"),
+    )
+    .expect("read cli-recipes");
+    let recipe = recipes
+        .lines()
+        .map(str::trim)
+        .find(|line| line.contains("--include-total"))
+        .expect("the skill documents a count recipe");
+    let recipe_args = shell::shell_arguments(recipe);
+    assert_eq!(
+        recipe_args.first().map(String::as_str),
+        Some("rusty_apple_mail_mcp"),
+        "the recipe must invoke the documented binary: {recipe}"
+    );
+
+    let mut args = vec![
+        "--mail-directory".to_string(),
+        mail_directory,
+        "--mail-version".to_string(),
+        mail_version,
+    ];
+    args.extend(recipe_args.into_iter().skip(1));
+    let output = cli().args(&args).output().expect("run cli");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "the documented count recipe must succeed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let page: serde_json::Value = serde_json::from_str(stdout.trim()).expect("json output");
+    assert_eq!(message_ids(&page), ["305"], "{page}");
+    assert_eq!(
+        page["total_matches"].as_u64(),
+        Some(1),
+        "the documented recipe must return the exact count: {page}"
+    );
+}
+
+#[test]
+fn search_when_participant_has_no_matches_then_guidance_names_the_participant() {
+    let (_temp_dir, mail_directory, mail_version) = seed_mail();
+
+    let page = run_search(
+        &mail_directory,
+        &mail_version,
+        &["--participant", "nobody@example.com"],
+    );
+
+    assert_eq!(page["outcome"].as_str(), Some("not_found"));
+    let guidance = page["guidance"].as_str().expect("guidance");
+    assert!(
+        guidance.contains("participant"),
+        "the empty Page must name the participant Filter: {guidance}"
     );
 }

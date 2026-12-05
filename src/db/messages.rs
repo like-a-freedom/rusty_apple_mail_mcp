@@ -1429,6 +1429,80 @@ mod tests {
     }
 
     #[test]
+    fn count_eligibility_matches_the_page_for_date_sender_and_participant() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("filters.db");
+        seed_counted_db(
+            &path,
+            &[
+                (1, "Filter Marker", 1, "<one@mail>"),
+                (2, "Filter Marker", 1, "<two@mail>"),
+                (3, "Filter Marker", 1, "<three@mail>"),
+            ],
+        );
+
+        let conn = Connection::open(&path).expect("open db");
+        conn.execute_batch(
+            r#"
+            CREATE TABLE recipients (message INTEGER, address INTEGER, type INTEGER);
+            INSERT INTO addresses (ROWID, address) VALUES
+                (1, 'alice@example.com'), (2, 'bob@example.com');
+            INSERT INTO recipients VALUES (1, 1, 1);
+            UPDATE messages SET sender = 1, date_received = 100 WHERE ROWID = 1;
+            UPDATE messages SET sender = 2, date_received = 200 WHERE ROWID = 2;
+            UPDATE messages SET sender = 3, date_received = 300 WHERE ROWID = 3;
+            "#,
+        )
+        .expect("seed filter columns");
+
+        let subject = SubjectCriterion::Literal("Filter Marker".to_string());
+        let assert_matching_eligibility = |filters: &SearchFilters<'_>, expected: usize| {
+            let rows =
+                search_messages_by_criterion(&conn, Some(&subject), filters).expect("page query");
+            let total =
+                count_messages_by_criterion(&conn, Some(&subject), filters).expect("count query");
+            assert_eq!(rows.len(), expected);
+            assert_eq!(
+                total, expected as u64,
+                "the count must apply the same predicate as the Page"
+            );
+        };
+
+        assert_matching_eligibility(
+            &SearchFilters {
+                sender: Some("alice@example.com"),
+                limit: 10,
+                ..Default::default()
+            },
+            1,
+        );
+        assert_matching_eligibility(
+            &SearchFilters {
+                participant: Some("alice@example.com"),
+                limit: 10,
+                ..Default::default()
+            },
+            1,
+        );
+        assert_matching_eligibility(
+            &SearchFilters {
+                date_from: Some(200 + COREDATA_EPOCH_OFFSET),
+                limit: 10,
+                ..Default::default()
+            },
+            2,
+        );
+        assert_matching_eligibility(
+            &SearchFilters {
+                date_to: Some(100 + COREDATA_EPOCH_OFFSET),
+                limit: 10,
+                ..Default::default()
+            },
+            1,
+        );
+    }
+
+    #[test]
     fn tokenize_filters_short_tokens() {
         let tokens = tokenize("FW: RE test");
         assert!(!tokens.contains(&"FW".to_string()));
