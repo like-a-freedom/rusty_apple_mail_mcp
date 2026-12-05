@@ -40,11 +40,17 @@ rusty_apple_mail_mcp search --sender "person@example.com" --date-from "2026-01-0
 rusty_apple_mail_mcp search --participant "person@example.com" --mailbox "Sent%20Items"
 ```
 
+`--limit` must be 1–100 (default 20). Rows that share a receive time page in descending row ID order,
+so an unchanged index travels the same way on every run.
+
 Continue while `has_more` is true:
 
 ```bash
 rusty_apple_mail_mcp search --sender "person@example.com" --limit 100 --offset 100
 ```
+
+`next_offset` appears only while `has_more` is true. A `not_found` at a nonzero offset closes the
+traversal: restart at offset 0 with the same filters instead of broadening.
 
 Done when: a narrow lookup names only message IDs the result list justifies, and an exhaustive
 lookup ends with `has_more` false.

@@ -400,6 +400,12 @@ The server is optimized to minimize token consumption:
 }
 ```
 
+`limit` must be 1–100 (default 20). Continue a traversal with the `next_offset` returned while
+`has_more` is true; a closed Page omits `next_offset` entirely. Rows that share a receive time page
+in descending row ID order, so an unchanged index yields the same Pages on every run. A `not_found`
+at a nonzero offset means the Page has no rows there: restart at offset 0 with the same filters
+rather than broadening.
+
 ### Sample message retrieval
 
 ```json

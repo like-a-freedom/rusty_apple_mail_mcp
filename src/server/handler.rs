@@ -156,7 +156,8 @@ impl MailMcpServer {
             Self::read_only_tool::<SearchMessagesParams, SearchMessagesResponse>(
                 "search_messages",
                 "Search Apple Mail by subject, date, sender, participant, account, or mailbox. \
-                 Returns id/subject/from/date/mailbox per result. At least one filter required.",
+                 Returns id/subject/from/date/mailbox per result. At least one filter required. \
+                 limit must be 1-100 (default 20).",
             ),
             Self::read_only_tool::<ListAccountsParams, ListAccountsResponse>(
                 "list_accounts",
@@ -227,7 +228,9 @@ impl ServerHandler for MailMcpServer {
                  to continue. \
                  Scope = startup account allowlist (--scope-account). \
                  Filter = per-call search constraint (search --account). \
-                 Partial/not_found responses include guidance. \
+                 Partial/not_found responses include guidance; search limit is 1-100 \
+                 (default 20). A not_found at a nonzero offset closes the traversal: \
+                 restart at offset 0 with the same Filters instead of broadening. \
                  Restart at offset 0 on revision mismatch.",
             )
     }
@@ -490,6 +493,116 @@ mod tests {
         let result = server.call_tool_by_name("search_messages", args).await;
 
         assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn call_tool_by_name_search_messages_rejects_zero_limit() {
+        let (_temp_dir, config) = create_temp_config();
+        let server = MailMcpServer::new(config).expect("server creation");
+
+        let mut args = Map::new();
+        args.insert("subject_query".to_string(), json!("Q3"));
+        args.insert("limit".to_string(), json!(0));
+
+        let err = server
+            .call_tool_by_name("search_messages", args)
+            .await
+            .expect_err("a page size of zero cannot be honoured");
+
+        assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+        assert!(
+            err.message.contains("limit must be between 1 and 100"),
+            "guidance must restate the accepted range: {err}"
+        );
+    }
+
+    /// Build a fixture whose index holds one in-Scope message, optionally also
+    /// holding an address that is only reachable outside that Scope.
+    fn create_scoped_index_config(out_of_scope_address: bool) -> (tempfile::TempDir, MailConfig) {
+        let temp_dir = tempfile::TempDir::new().expect("temp dir");
+        let mail_directory = temp_dir.path().to_path_buf();
+        let mail_version = "V10".to_string();
+        let db_dir = mail_directory.join(&mail_version).join("MailData");
+        std::fs::create_dir_all(&db_dir).expect("mail data dir");
+        let db_path = db_dir.join("Envelope Index");
+        let conn = rusqlite::Connection::open(&db_path).expect("create db");
+        conn.execute_batch(
+            r#"
+            CREATE TABLE subjects (ROWID INTEGER PRIMARY KEY, subject TEXT);
+            CREATE TABLE addresses (ROWID INTEGER PRIMARY KEY, address TEXT);
+            CREATE TABLE mailboxes (ROWID INTEGER PRIMARY KEY, url TEXT);
+            CREATE TABLE message_global_data (ROWID INTEGER PRIMARY KEY, message_id INTEGER, message_id_header TEXT);
+            CREATE TABLE messages (
+                ROWID INTEGER PRIMARY KEY,
+                subject INTEGER,
+                sender INTEGER,
+                mailbox INTEGER,
+                summary INTEGER,
+                date_sent INTEGER,
+                date_received INTEGER,
+                message_id TEXT,
+                global_message_id INTEGER
+            );
+            INSERT INTO subjects VALUES (1, 'Q3 Review');
+            INSERT INTO addresses VALUES (1, 'alice@example.com');
+            INSERT INTO mailboxes VALUES (1, 'imap://account-a/INBOX');
+            INSERT INTO messages VALUES (1, 1, 1, 1, NULL, 748051200, 748051200, '<msg1@mail>', NULL);
+            "#,
+        )
+        .expect("seed db");
+        if out_of_scope_address {
+            conn.execute(
+                "INSERT INTO addresses (ROWID, address) VALUES (2, 'carol@example.com')",
+                [],
+            )
+            .expect("seed out-of-scope address");
+        }
+        drop(conn);
+
+        let config = MailConfig::new(
+            mail_directory,
+            mail_version,
+            Some(vec!["imap://account-a".to_string()]),
+            HashMap::new(),
+            None,
+        )
+        .expect("scoped config");
+        (temp_dir, config)
+    }
+
+    /// Run a sender search for an address that no in-Scope message uses and
+    /// return the outcome and guidance of the resulting empty first Page.
+    async fn empty_page_outcome_and_guidance(out_of_scope_address: bool) -> (String, String) {
+        let (_temp, config) = create_scoped_index_config(out_of_scope_address);
+        let server = MailMcpServer::new(config).expect("server creation");
+
+        let mut args = Map::new();
+        args.insert("sender".to_string(), json!("carol@example.com"));
+
+        let result = server
+            .call_tool_by_name("search_messages", args)
+            .await
+            .expect("an empty Page is a successful outcome");
+        let payload = result.structured_content.expect("structured payload");
+
+        let outcome = payload["outcome"].as_str().expect("outcome").to_string();
+        let guidance = payload["guidance"].as_str().expect("guidance").to_string();
+        (outcome, guidance)
+    }
+
+    #[tokio::test]
+    async fn search_when_empty_first_page_then_guidance_is_identical_across_scope_fixtures() {
+        // The two indexes differ only by an address reachable outside the
+        // Scope, so the scoped outcome is the same and so must be the guidance.
+        let (outcome_without, guidance_without) = empty_page_outcome_and_guidance(false).await;
+        let (outcome_with, guidance_with) = empty_page_outcome_and_guidance(true).await;
+
+        assert_eq!(outcome_without, "not_found");
+        assert_eq!(outcome_with, "not_found");
+        assert_eq!(
+            guidance_without, guidance_with,
+            "guidance must derive from the scoped outcome, not from an index-wide address probe"
+        );
     }
 
     #[test]

@@ -45,11 +45,16 @@ Done when: Scope and Filter stay distinct, and every account or mailbox selector
 ## 3. Search
 
 `search` needs at least one filter: `--subject-query`, `--date-from`, `--date-to`, `--sender`,
-`--participant`, `--account`, or `--mailbox`. Start with the narrowest filter that can answer the
-question. Broaden it only after the result is `not_found` or the evidence is too thin.
+`--participant`, `--account`, or `--mailbox`. `--limit` accepts 1–100 and defaults to 20. Start with
+the narrowest filter that can answer the question. Broaden it only after the result is `not_found` or
+the evidence is too thin.
 
 For exhaustive work, continue with `--offset <next_offset>` while `has_more` is true, and stop when
-`has_more` is false.
+`has_more` is false. `next_offset` is present only while `has_more` is true. Rows that share a receive
+time page in descending row ID order, so an unchanged index travels the same way on every run.
+
+A `not_found` at a nonzero offset means the Page has no rows there and the traversal is closed:
+restart at offset 0 with the same filters instead of broadening.
 
 Done when: a narrow lookup names only message IDs the result list justifies, and an exhaustive
 lookup ends with `has_more` false.

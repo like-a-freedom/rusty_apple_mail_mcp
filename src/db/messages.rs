@@ -175,7 +175,7 @@ pub fn search_messages(
         LEFT JOIN mailboxes mb ON m.mailbox = mb.ROWID
         LEFT JOIN message_global_data mgd ON mgd.ROWID = m.global_message_id
         {where_clause}
-        ORDER BY m.date_received DESC LIMIT ? OFFSET ?
+        ORDER BY m.date_received DESC, m.ROWID DESC LIMIT ? OFFSET ?
         "#
     );
 

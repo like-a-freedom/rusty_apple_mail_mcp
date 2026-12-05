@@ -55,7 +55,7 @@ pub fn search_messages(
         ));
     }
 
-    if args.limit > 100 {
+    if !(1..=100).contains(&args.limit) {
         return Err(MailMcpError::Validation(format!(
             "limit must be between 1 and 100, got {}; use --offset to paginate beyond 100 results",
             args.limit

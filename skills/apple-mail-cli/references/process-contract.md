@@ -31,8 +31,11 @@ Done when: you branch on the category instead of treating every non-zero exit as
 
 A structured error carries `error_kind`, `message`, and `guidance`.
 
-- Fix bad parameters directly when the kind says the arguments are wrong.
-- Broaden the query only after `outcome: "not_found"` or a not-found exit proves the current evidence path failed.
+- Fix bad parameters directly when the kind says the arguments are wrong. `bad_limit` covers a
+  `--limit` outside 1–100, including `0`.
+- Broaden the query only after `outcome: "not_found"` on a first Page (offset 0) proves the current
+  evidence path failed. A `not_found` at a nonzero offset closes the traversal: restart at offset 0
+  with the same filters instead.
 - Retry only retryable or unavailable failures.
 - Ask for access or configuration when Full Disk Access, the mail path, the mail version, the account selector, or the Scope is missing.
 

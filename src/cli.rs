@@ -82,7 +82,7 @@ pub struct SearchArgs {
     /// percent-encode multi-word names, e.g. `Sent%20Items`)
     #[arg(long)]
     pub mailbox: Option<String>,
-    /// Maximum number of results (default 20, max 100)
+    /// Maximum number of results (default 20, min 1, max 100)
     #[arg(long, default_value = "20")]
     pub limit: u32,
     /// Offset for pagination

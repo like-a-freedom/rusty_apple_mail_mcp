@@ -84,12 +84,12 @@ pub fn execute_skills(args: &crate::cli::skills::SkillsArgs, pretty: bool) -> u8
         Ok(text) => match write_text(&text) {
             Ok(()) => exit_code::SUCCESS,
             Err(io_err) => {
-                write_error(&MailMcpError::Io(io_err));
+                let _ = write_error(&MailMcpError::Io(io_err));
                 exit_code::INTERNAL
             }
         },
         Err(err) => {
-            write_error(&err);
+            let _ = write_error(&err);
             u8::from(&err)
         }
     }
@@ -105,13 +105,13 @@ where
         Ok(value) => {
             if let Err(io_err) = write_success(&value, pretty) {
                 let err = MailMcpError::Io(io_err);
-                write_error(&err);
+                let _ = write_error(&err);
                 return exit_code::INTERNAL;
             }
             exit_code::SUCCESS
         }
         Err(err) => {
-            write_error(&err);
+            let _ = write_error(&err);
             u8::from(&err)
         }
     }

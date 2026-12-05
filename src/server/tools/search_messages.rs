@@ -30,7 +30,7 @@ pub struct SearchMessagesParams {
     pub account: Option<String>,
     /// Mailbox name or fragment
     pub mailbox: Option<String>,
-    /// Maximum number of results (default 20, max 100)
+    /// Maximum number of results (default 20, min 1, max 100)
     #[serde(default = "default_limit")]
     pub limit: u32,
     /// Offset for pagination (use `next_offset` from previous response)
@@ -198,7 +198,7 @@ fn validate_params(params: &SearchMessagesParams) -> Result<(), String> {
         );
     }
 
-    if params.limit > 100 {
+    if !(1..=100).contains(&params.limit) {
         return Err(format!(
             "limit must be between 1 and 100, got {}; use --offset to paginate beyond 100 results",
             params.limit
@@ -379,29 +379,37 @@ fn resolve_account_filter(
     Ok(Some(canonical))
 }
 
-fn build_not_found_guidance(
-    repo: &dyn MailRepository,
-    params: &SearchMessagesParams,
-) -> Result<String, MailMcpError> {
+/// Build the guidance for an empty Page from the request and its scoped outcome.
+///
+/// The guidance never probes the index for an address: an address that is only
+/// reachable outside the Scope would otherwise change the advice for two
+/// requests whose scoped outcome is identical.
+fn build_not_found_guidance(params: &SearchMessagesParams) -> String {
+    if params.offset > 0 {
+        return format!(
+            "No rows at offset {} with these Filters, so this Page closes the traversal. \
+             Restart at offset 0 with the same Filters to re-scan.",
+            params.offset
+        );
+    }
+
     if let Some(sender) = params.sender.as_deref() {
-        if !repo.address_exists(sender)? {
-            return Ok(format!(
-                "Sender address \"{sender}\" was not found in Apple Mail. Check the spelling with list_accounts or use a different account filter."
-            ));
-        }
-        return Ok("No messages match the provided filters. Try broadening the date range or shortening subject_query to one or two keywords.".to_string());
+        return format!(
+            "No messages from \"{sender}\" match these Filters. \
+             Verify the address with list_accounts and check the Filters before broadening."
+        );
     }
 
     if let Some(participant) = params.participant.as_deref() {
-        if !repo.address_exists(participant)? {
-            return Ok(format!(
-                "Participant address \"{participant}\" was not found in Apple Mail. Verify the address with list_accounts or try a different account filter."
-            ));
-        }
-        return Ok("No messages match the provided filters. Try broadening the date range or changing the mailbox filter.".to_string());
+        return format!(
+            "No messages with participant \"{participant}\" match these Filters. \
+             Verify the address with list_accounts and check the Filters before broadening."
+        );
     }
 
-    Ok("No messages match the provided filters. Try broadening the date range, shortening subject_query to one or two keywords, or verifying the sender address with list_accounts.".to_string())
+    "No messages match these Filters. Check the subject query and the date range \
+     before broadening."
+        .to_string()
 }
 
 fn search_rows_with_subject_fallback(
@@ -497,9 +505,8 @@ pub async fn search_messages_with_repo(
             filters_description,
         );
         return Ok(SearchMessagesResponse::not_found(build_not_found_guidance(
-            repo.as_ref(),
             &params,
-        )?));
+        )));
     }
 
     let hydration_started = Instant::now();
@@ -528,7 +535,21 @@ pub async fn search_messages_with_repo(
         total_started.elapsed().as_millis(),
         filters_description,
     );
-    let next_offset = has_more.then_some(params.offset + params.limit);
+    let next_offset = if !has_more {
+        None
+    } else {
+        // The offset is a cursor this tool hands back, so a cursor past the
+        // representable range rejects the request here rather than failing on
+        // the next call.
+        Some(params.offset.checked_add(params.limit).ok_or_else(|| {
+            MailMcpError::Validation(format!(
+                "Cannot continue past offset {} with limit {}: the next page offset would \
+                 overflow u32. Narrow the search (fewer or broader filters) and restart from \
+                 offset 0.",
+                params.offset, params.limit
+            ))
+        })?)
+    };
     Ok(SearchMessagesResponse::success(
         messages,
         has_more,
@@ -655,6 +676,115 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("limit must be between 1 and 100"));
+    }
+
+    /// Repository double that ignores `offset`, so a page can still report more
+    /// rows even when the requested offset already sits at the top of `u32`.
+    ///
+    /// The SQLite backend cannot reach that state: skipping four billion rows
+    /// always returns an empty page first. The overflow check therefore lives
+    /// at the tool's domain boundary, not in the SQL layer.
+    #[derive(Debug)]
+    struct OffsetBlindRepo {
+        inner: FakeMailRepository,
+    }
+
+    impl MailRepository for OffsetBlindRepo {
+        fn search_messages(&self, params: SearchParams) -> Result<Vec<MessageRow>, MailMcpError> {
+            self.inner.search_messages(SearchParams {
+                offset: 0,
+                ..params
+            })
+        }
+
+        fn get_message(&self, id: i64) -> Result<Option<MessageRow>, MailMcpError> {
+            self.inner.get_message(id)
+        }
+
+        fn get_recipients(&self, message_id: i64) -> Result<Vec<(String, i32)>, MailMcpError> {
+            self.inner.get_recipients(message_id)
+        }
+
+        fn list_mailboxes(&self) -> Result<Vec<(i64, String)>, MailMcpError> {
+            self.inner.list_mailboxes()
+        }
+
+        fn list_accounts(&self) -> Result<Vec<crate::db::AccountRow>, MailMcpError> {
+            self.inner.list_accounts()
+        }
+
+        fn count_messages_in_mailbox(&self, mailbox_id: i64) -> Result<i64, MailMcpError> {
+            self.inner.count_messages_in_mailbox(mailbox_id)
+        }
+
+        fn address_exists(&self, address: &str) -> Result<bool, MailMcpError> {
+            self.inner.address_exists(address)
+        }
+
+        fn get_message_metadata(
+            &self,
+            message_ids: &[i64],
+        ) -> Result<HashMap<i64, crate::db::MessageMetadata>, MailMcpError> {
+            self.inner.get_message_metadata(message_ids)
+        }
+
+        fn detect_epoch_offset(&self) -> Result<i64, MailMcpError> {
+            self.inner.detect_epoch_offset()
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            &self.inner
+        }
+    }
+
+    #[tokio::test]
+    async fn search_when_next_offset_would_overflow_then_returns_validation_error() {
+        let (_temp, config) = make_test_config();
+        let (repo, _shared) = make_fake_repo();
+
+        for rowid in 1..=25 {
+            let message = MessageRow {
+                rowid,
+                subject: Some("TieBreak Subject".to_string()),
+                sender: Some("alice@example.com".to_string()),
+                mailbox_url: Some("imap://test@example.com/INBOX".to_string()),
+                date_sent: Some(1_000_000_000 + rowid),
+                date_received: Some(1_000_000_000 + rowid),
+                message_id: Some(format!("<tie{rowid}@mail>")),
+                global_message_id: Some(rowid),
+                message_id_header: Some(format!("<tie{rowid}@mail>")),
+            };
+            repo.messages.lock().unwrap().insert(rowid, message);
+        }
+
+        let repo: Arc<dyn MailRepository> = Arc::new(OffsetBlindRepo { inner: repo });
+        let store = Arc::new(crate::mail::FakeAttachmentStore::default());
+
+        let params = SearchMessagesParams {
+            subject_query: Some("TieBreak".to_string()),
+            date_from: None,
+            date_to: None,
+            sender: None,
+            participant: None,
+            account: None,
+            mailbox: None,
+            limit: 10,
+            offset: u32::MAX,
+            include_body_preview: false,
+        };
+
+        let err = search_messages_with_repo(&config, repo, store, &test_locator(), params)
+            .await
+            .expect_err("an unrepresentable continuation offset must be rejected");
+
+        assert!(
+            matches!(err, MailMcpError::Validation(_)),
+            "expected a validation failure, got: {err:?}"
+        );
+        assert!(
+            err.to_string().contains("restart from offset 0"),
+            "the rejection must tell the caller how to continue: {err}"
+        );
     }
 
     #[tokio::test]
