@@ -6,11 +6,13 @@ use crate::error::MailMcpError;
 use crate::mail::{CacheRegistry, EmlxLocator, FilesystemAttachmentStore};
 use crate::server::tools::{
     GetAttachmentParams, GetAttachmentResponse, GetMessageParams, GetMessageResponse,
-    ListAccountsParams, ListAccountsResponse, SearchMessagesParams, SearchMessagesResponse,
+    ListAccountsParams, ListAccountsResponse, SearchMessagesOutput, SearchMessagesParams,
+    SearchMessagesResponse,
 };
 use crate::server::tools::{
     get_attachment_content as server_get_attachment, get_message as server_get_message,
-    list_accounts as server_list_accounts, search_messages_with_mode as server_search_messages,
+    list_accounts as server_list_accounts,
+    search_messages_with_options_sync as server_search_messages,
 };
 
 fn open_repo_store(
@@ -45,6 +47,24 @@ pub fn search_messages(
     args: super::SearchArgs,
     subject_match: SubjectMatch,
 ) -> Result<SearchMessagesResponse, MailMcpError> {
+    let options = super::SearchBinaryOptions {
+        subject_match,
+        include_total: false,
+    };
+    search_messages_with_options(config, args, options).map(Into::into)
+}
+
+/// Execute search_messages with the binary-only search options.
+///
+/// # Errors
+///
+/// Returns [`MailMcpError::Validation`] when no Filter is given, `limit` is
+/// outside 1-100, or `literal` is requested without a non-blank subject.
+pub fn search_messages_with_options(
+    config: &MailConfig,
+    args: super::SearchArgs,
+    options: super::SearchBinaryOptions,
+) -> Result<SearchMessagesOutput, MailMcpError> {
     let has_any_filter = args.subject_query.is_some()
         || args.date_from.is_some()
         || args.date_to.is_some()
@@ -80,7 +100,7 @@ pub fn search_messages(
         offset: args.offset,
         include_body_preview: args.include_body_preview,
     };
-    server_search_messages(config, params, subject_match)
+    server_search_messages(config, params, options.subject_match, options.include_total)
 }
 
 /// Execute get_message command.

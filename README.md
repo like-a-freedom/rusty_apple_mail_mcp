@@ -113,6 +113,7 @@ rusty_apple_mail_mcp list-accounts --include-mailboxes
 # Search messages
 rusty_apple_mail_mcp search --subject-query "invoice"
 rusty_apple_mail_mcp search --subject-match literal --subject-query "[OVERTIME] update"
+rusty_apple_mail_mcp search --subject-query "invoice" --include-total
 rusty_apple_mail_mcp search --sender "john@example.com" --limit 10
 rusty_apple_mail_mcp search --date-from "2024-01-01" --date-to "2024-12-31"
 rusty_apple_mail_mcp search --mailbox "INBOX" --include-body-preview
@@ -403,11 +404,13 @@ The server is optimized to minimize token consumption:
 
 `limit` must be 1–100 (default 20). `subject_query` is matched as tokens by default (punctuation
 and spacing ignored); set `"subject_match": "literal"` to match the query as one exact substring —
-useful for bracketed or `%`/`_`-bearing subjects. Continue a traversal with the `next_offset` returned while
-`has_more` is true; a closed Page omits `next_offset` entirely. Rows that share a receive time page
-in descending row ID order, so an unchanged index yields the same Pages on every run. A `not_found`
-at a nonzero offset means the Page has no rows there: restart at offset 0 with the same filters
-rather than broadening.
+useful for bracketed or `%`/`_`-bearing subjects. Set `"include_total": true` (CLI `--include-total`)
+to add `total_matches`, the exact number of matching index rows for the same filters before
+pagination; ordinary Pages omit it and run no count. Continue a traversal with the `next_offset`
+returned while `has_more` is true; a closed Page omits `next_offset` entirely. Rows that share a
+receive time page in descending row ID order, so an unchanged index yields the same Pages on every
+run. A `not_found` at a nonzero offset means the Page has no rows there: restart at offset 0 with the
+same filters rather than broadening.
 
 ### Sample message retrieval
 

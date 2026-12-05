@@ -54,6 +54,10 @@ By default `--subject-query` is split into tokens and punctuation and spacing ar
 `\` as plain text. Literal mode needs a non-blank query, never falls back to tokens, and is not a
 filter on its own.
 
+When the question is "how many matched?" rather than "which ones?", add `--include-total`. It returns
+`total_matches`, the exact matching-row count for the same filters before pagination. Ordinary
+searches omit the field and skip the count; `--include-total` alone is not a filter.
+
 For exhaustive work, continue with `--offset <next_offset>` while `has_more` is true, and stop when
 `has_more` is false. `next_offset` is present only while `has_more` is true. Rows that share a receive
 time page in descending row ID order, so an unchanged index travels the same way on every run.

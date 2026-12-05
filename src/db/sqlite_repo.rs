@@ -5,10 +5,10 @@ use crate::db::connection::open_readonly;
 use crate::db::epoch::detect_epoch_offset_seconds;
 use crate::db::mailboxes::{count_messages_in_mailbox, list_mailboxes};
 use crate::db::messages::{
-    MessageRow, SearchFilters, SubjectCriterion, get_message_by_id, get_recipients,
-    search_messages_by_criterion,
+    MessageRow, SearchFilters, SubjectCriterion, count_messages_by_criterion, get_message_by_id,
+    get_recipients, search_messages_by_criterion, search_page_by_criterion,
 };
-use crate::db::{MailRepository, MessageMetadata, SearchParams};
+use crate::db::{MailRepository, MessageMetadata, MessagePage, SearchParams};
 use crate::error::MailMcpError;
 use rusqlite::Connection;
 use std::any::Any;
@@ -67,28 +67,35 @@ impl MailRepository for SqliteMailRepository {
         params: SearchParams,
         subject: Option<&SubjectCriterion>,
     ) -> Result<Vec<MessageRow>, MailMcpError> {
-        // An explicit criterion supersedes the raw subject text in `params`.
-        let from_params = match subject {
-            Some(_) => None,
-            None => params
-                .subject_query
-                .as_deref()
-                .map(|text| SubjectCriterion::Tokens(text.to_string())),
-        };
-        let criterion = subject.or(from_params.as_ref());
-        let filters = SearchFilters {
-            date_from: params.date_from,
-            date_to: params.date_to,
-            sender: params.sender.as_deref(),
-            participant: params.participant.as_deref(),
-            account: params.account.as_deref(),
-            allowed_accounts: params.allowed_accounts.as_deref(),
-            mailbox: params.mailbox.as_deref(),
-            limit: params.limit,
-            offset: params.offset,
-        };
+        let (criterion, filters) = resolve_criterion(&params, subject);
         let conn = self.conn.lock().unwrap();
-        search_messages_by_criterion(&conn, criterion, &filters)
+        search_messages_by_criterion(&conn, criterion.as_ref(), &filters)
+    }
+
+    fn search_messages_page(
+        &self,
+        params: SearchParams,
+        subject: Option<&SubjectCriterion>,
+        include_total: bool,
+    ) -> Result<MessagePage, MailMcpError> {
+        let (criterion, filters) = resolve_criterion(&params, subject);
+        let mut conn = self.conn.lock().unwrap();
+        let (rows, total_matches) =
+            search_page_by_criterion(&mut conn, criterion.as_ref(), &filters, include_total)?;
+        Ok(MessagePage {
+            rows,
+            total_matches,
+        })
+    }
+
+    fn count_messages_matching(
+        &self,
+        params: &SearchParams,
+        subject: Option<&SubjectCriterion>,
+    ) -> Result<u64, MailMcpError> {
+        let (criterion, filters) = resolve_criterion(params, subject);
+        let conn = self.conn.lock().unwrap();
+        count_messages_by_criterion(&conn, criterion.as_ref(), &filters)
     }
 
     fn get_message(&self, id: i64) -> Result<Option<MessageRow>, MailMcpError> {
@@ -175,6 +182,34 @@ impl MailRepository for SqliteMailRepository {
     fn as_any(&self) -> &dyn Any {
         self
     }
+}
+
+/// Resolve the subject criterion and the borrowed Filters for one query.
+///
+/// An explicit criterion supersedes the raw subject text in `params`, so a
+/// literal request can never fall back to the token path.
+fn resolve_criterion<'a>(
+    params: &'a SearchParams,
+    subject: Option<&SubjectCriterion>,
+) -> (Option<SubjectCriterion>, SearchFilters<'a>) {
+    let criterion = subject.cloned().or_else(|| {
+        params
+            .subject_query
+            .as_deref()
+            .map(|text| SubjectCriterion::Tokens(text.to_string()))
+    });
+    let filters = SearchFilters {
+        date_from: params.date_from,
+        date_to: params.date_to,
+        sender: params.sender.as_deref(),
+        participant: params.participant.as_deref(),
+        account: params.account.as_deref(),
+        allowed_accounts: params.allowed_accounts.as_deref(),
+        mailbox: params.mailbox.as_deref(),
+        limit: params.limit,
+        offset: params.offset,
+    };
+    (criterion, filters)
 }
 
 #[cfg(test)]

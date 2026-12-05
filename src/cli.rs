@@ -151,6 +151,8 @@ pub use commands::{get_attachment, get_message, list_accounts, search_messages};
 pub struct SearchBinaryOptions {
     /// How `--subject-query` is matched (`tokens` by default).
     pub subject_match: SubjectMatch,
+    /// Request the exact matching-row count for the same Filters.
+    pub include_total: bool,
 }
 
 /// A parsed command line: the derived [`Cli`] plus the binary-only options.
@@ -180,13 +182,21 @@ pub fn runtime_command() -> clap::Command {
     let mut command = Cli::command();
     if let Some(search) = command.find_subcommand_mut("search") {
         // `Command::arg` consumes the command, so rebuild the subcommand in place.
-        *search = search.clone().arg(
-            clap::Arg::new("subject-match")
-                .long("subject-match")
-                .value_name("MODE")
-                .value_parser(parse_subject_match)
-                .help("Subject match mode: tokens (default) or literal substring"),
-        );
+        *search = search
+            .clone()
+            .arg(
+                clap::Arg::new("subject-match")
+                    .long("subject-match")
+                    .value_name("MODE")
+                    .value_parser(parse_subject_match)
+                    .help("Subject match mode: tokens (default) or literal substring"),
+            )
+            .arg(
+                clap::Arg::new("include-total")
+                    .long("include-total")
+                    .action(clap::ArgAction::SetTrue)
+                    .help("Add total_matches, the exact matching-row count for these Filters"),
+            );
     }
     command
 }
@@ -204,11 +214,12 @@ where
 {
     let matches = runtime_command().try_get_matches_from(args)?;
     let cli = Cli::from_arg_matches(&matches)?;
+    let search_matches = matches.subcommand_matches("search");
     let search = SearchBinaryOptions {
-        subject_match: matches
-            .subcommand_matches("search")
+        subject_match: search_matches
             .and_then(|search| search.get_one::<SubjectMatch>("subject-match").copied())
             .unwrap_or_default(),
+        include_total: search_matches.is_some_and(|search| search.get_flag("include-total")),
     };
     Ok(ParsedCli { cli, search })
 }

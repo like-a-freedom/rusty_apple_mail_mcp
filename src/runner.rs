@@ -68,10 +68,10 @@ pub async fn run() -> Result<()> {
             let config = start_config(&overrides, used_legacy_scope_account);
             let exit = execution::execute(
                 || {
-                    crate::cli::commands::search_messages(
+                    crate::cli::commands::search_messages_with_options(
                         &config,
                         args,
-                        search_options.subject_match,
+                        search_options,
                     )
                 },
                 parsed.cli.pretty,

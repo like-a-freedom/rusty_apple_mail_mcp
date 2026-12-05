@@ -181,7 +181,33 @@ fn all_tools_are_pure_read_only_no_db_mutation() {
         },
     );
 
-    // 3. get_message with body and attachments
+    // 3. search_messages with an exact count (the counted route reads a
+    //    deferred transaction and must still leave the index untouched).
+    let counted = search_messages_with_options_sync(
+        &config,
+        SearchMessagesParams {
+            subject_query: Some("Q3".to_string()),
+            date_from: None,
+            date_to: None,
+            sender: None,
+            participant: None,
+            account: None,
+            mailbox: None,
+            limit: 20,
+            offset: 0,
+            include_body_preview: false,
+        },
+        rusty_apple_mail_mcp::db::SubjectMatch::Tokens,
+        true,
+    )
+    .expect("counted search");
+    assert_eq!(
+        counted.total_matches,
+        Some(1),
+        "the counted route must count the seeded message"
+    );
+
+    // 4. get_message with body and attachments
     let _ = get_message(
         &repo,
         &store,
@@ -198,7 +224,7 @@ fn all_tools_are_pure_read_only_no_db_mutation() {
         },
     );
 
-    // 4. get_attachment_content
+    // 5. get_attachment_content
     let _ = get_attachment_content(
         &repo,
         &store,

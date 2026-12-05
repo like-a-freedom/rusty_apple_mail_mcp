@@ -28,6 +28,17 @@ pub struct MessageMetadata {
     pub attachment_count: u32,
 }
 
+/// Result of a Page query: its lookahead rows and an optional exact count.
+///
+/// `rows` may include one more row than the requested Page so the caller can
+/// decide `has_more`. `total_matches` is present only when a count was asked
+/// for, and always describes the whole matching Corpus, not the Page.
+#[derive(Debug, Clone, Default)]
+pub struct MessagePage {
+    pub rows: Vec<MessageRow>,
+    pub total_matches: Option<u64>,
+}
+
 /// Repository trait for Apple Mail data access.
 ///
 /// This trait defines the seam between tools (MCP handlers) and data storage.
@@ -57,6 +68,46 @@ pub trait MailRepository: Send + Sync {
                 "This repository cannot run a literal subject match.".to_string(),
             )),
         }
+    }
+
+    /// Run a Page query, optionally with an exact count.
+    ///
+    /// The default implementation issues two searches. The production SQLite
+    /// adapter overrides this to read the count and the lookahead rows inside
+    /// one snapshot; backends that cannot offer that still return a correct
+    /// pair, just from two observations.
+    fn search_messages_page(
+        &self,
+        params: SearchParams,
+        subject: Option<&SubjectCriterion>,
+        include_total: bool,
+    ) -> Result<MessagePage, MailMcpError> {
+        let total_matches = if include_total {
+            Some(self.count_messages_matching(&params, subject)?)
+        } else {
+            None
+        };
+        let rows = self.search_messages_matching(params, subject)?;
+        Ok(MessagePage {
+            rows,
+            total_matches,
+        })
+    }
+
+    /// Count the rows a Page would traverse, ignoring its limit and offset.
+    ///
+    /// The default implementation pages through every matching row; a storage
+    /// backend with an aggregate query overrides it.
+    fn count_messages_matching(
+        &self,
+        params: &SearchParams,
+        subject: Option<&SubjectCriterion>,
+    ) -> Result<u64, MailMcpError> {
+        let mut counting = params.clone();
+        counting.limit = u32::MAX;
+        counting.offset = 0;
+        let rows = self.search_messages_matching(counting, subject)?;
+        Ok(u64::try_from(rows.len()).unwrap_or(u64::MAX))
     }
 
     /// Get a single message by row ID.

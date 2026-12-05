@@ -701,3 +701,169 @@ fn search_executes_the_documented_literal_recipe() {
         "the documented literal recipe must match only the bracketed subject: {page}"
     );
 }
+
+/// Seed a corpus that separates the Page size from the Corpus count.
+///
+/// Three rows sit in `account-a` (two share one RFC `Message-ID`) and one sits
+/// in `account-b`, all matching `Count Marker`. Row IDs start at 301 so the
+/// expected order reads directly in the assertions.
+fn seed_counted_mail() -> (TempDir, String, String) {
+    let (temp_dir, config) = make_test_config();
+    {
+        let conn = rusqlite::Connection::open(config.envelope_db_path()).expect("open index");
+        let rows: [(i64, i64, &str); 4] = [
+            (301, 1, "<dup@mail>"),
+            (302, 1, "<dup@mail>"),
+            (303, 1, "<third@mail>"),
+            (304, 2, "<outside@mail>"),
+        ];
+        for (rowid, mailbox, header) in rows {
+            conn.execute(
+                "INSERT INTO subjects (ROWID, subject) VALUES (?1, 'Count Marker')",
+                [rowid],
+            )
+            .expect("seed subject");
+            conn.execute(
+                "INSERT INTO message_global_data (ROWID, message_id, message_id_header) \
+                 VALUES (?1, ?1, ?2)",
+                rusqlite::params![rowid, header],
+            )
+            .expect("seed global data");
+            conn.execute(
+                "INSERT INTO messages (ROWID, subject, sender, mailbox, date_sent, date_received, message_id, global_message_id) \
+                 VALUES (?1, ?1, NULL, ?2, 700000000, 700000000, ?3, ?1)",
+                rusqlite::params![rowid, mailbox, header],
+            )
+            .expect("seed message");
+        }
+    }
+    let mail_directory = config.mail_directory.display().to_string();
+    let mail_version = config.mail_version.clone();
+    (temp_dir, mail_directory, mail_version)
+}
+
+#[test]
+fn search_when_total_requested_then_counts_the_corpus_before_paging() {
+    let (_temp_dir, mail_directory, mail_version) = seed_counted_mail();
+
+    let counted = run_search(
+        &mail_directory,
+        &mail_version,
+        &[
+            "--subject-query",
+            "Count Marker",
+            "--limit",
+            "2",
+            "--include-total",
+        ],
+    );
+    assert_eq!(
+        counted["total_matches"].as_u64(),
+        Some(4),
+        "the count covers the Corpus, not the Page or distinct headers: {counted}"
+    );
+    assert_eq!(
+        message_ids(&counted).len(),
+        2,
+        "the Page still honours its limit: {counted}"
+    );
+    assert_eq!(counted["has_more"].as_bool(), Some(true));
+    assert_eq!(counted["next_offset"].as_u64(), Some(2));
+
+    // An ordinary response omits the field entirely instead of sending null.
+    let ordinary = run_search(
+        &mail_directory,
+        &mail_version,
+        &["--subject-query", "Count Marker", "--limit", "2"],
+    );
+    assert!(
+        ordinary.get("total_matches").is_none(),
+        "an ordinary Page must not carry a count: {ordinary}"
+    );
+}
+
+#[test]
+fn search_when_total_and_mailbox_filter_then_counts_the_same_eligibility() {
+    let (_temp_dir, mail_directory, mail_version) = seed_counted_mail();
+
+    let counted = run_search(
+        &mail_directory,
+        &mail_version,
+        &[
+            "--subject-query",
+            "Count Marker",
+            "--mailbox",
+            "account-b",
+            "--include-total",
+        ],
+    );
+    assert_eq!(message_ids(&counted), ["304"]);
+    assert_eq!(
+        counted["total_matches"].as_u64(),
+        Some(1),
+        "the count must apply the Mailbox Filter: {counted}"
+    );
+}
+
+#[test]
+fn search_when_total_requested_and_no_matches_then_returns_zero() {
+    let (_temp_dir, mail_directory, mail_version) = seed_counted_mail();
+
+    let page = run_search(
+        &mail_directory,
+        &mail_version,
+        &["--subject-query", "No Such Subject", "--include-total"],
+    );
+    assert_eq!(page["outcome"].as_str(), Some("not_found"));
+    assert_eq!(
+        page["total_matches"].as_u64(),
+        Some(0),
+        "a requested count is present even when it is zero: {page}"
+    );
+    assert!(message_ids(&page).is_empty());
+}
+
+#[test]
+fn search_when_offset_is_out_of_range_then_returns_positive_total_with_empty_page() {
+    let (_temp_dir, mail_directory, mail_version) = seed_counted_mail();
+
+    let page = run_search(
+        &mail_directory,
+        &mail_version,
+        &[
+            "--subject-query",
+            "Count Marker",
+            "--limit",
+            "2",
+            "--offset",
+            "4",
+            "--include-total",
+        ],
+    );
+    assert_eq!(page["outcome"].as_str(), Some("not_found"));
+    assert!(message_ids(&page).is_empty());
+    assert_eq!(page["has_more"].as_bool(), Some(false));
+    assert!(
+        page.get("next_offset").is_none(),
+        "an empty continuation closes: {page}"
+    );
+    assert_eq!(
+        page["total_matches"].as_u64(),
+        Some(4),
+        "the count still describes the nonempty Corpus: {page}"
+    );
+    assert!(
+        page["guidance"]
+            .as_str()
+            .is_some_and(|guidance| guidance.contains("offset")),
+        "the guidance must name the offset: {page}"
+    );
+}
+
+#[test]
+fn search_include_total_alone_is_not_a_filter() {
+    let (_temp_dir, mail_directory, mail_version) = seed_counted_mail();
+
+    let rejected = run_search_failure(&mail_directory, &mail_version, &["--include-total"]);
+    assert_eq!(rejected["error_kind"], "missing_filter", "{rejected}");
+}

@@ -39,6 +39,7 @@ rusty_apple_mail_mcp search --subject-query "invoice" --limit 20
 rusty_apple_mail_mcp search --sender "person@example.com" --date-from "2026-01-01" --limit 100
 rusty_apple_mail_mcp search --participant "person@example.com" --mailbox "Sent%20Items"
 rusty_apple_mail_mcp search --subject-match literal --subject-query "[OVERTIME] update"
+rusty_apple_mail_mcp search --subject-query "invoice" --include-total --limit 20
 ```
 
 `--limit` must be 1–100 (default 20). Rows that share a receive time page in descending row ID order,
@@ -48,6 +49,10 @@ so an unchanged index travels the same way on every run.
 and spacing. `literal` matches the stored subject as one exact substring, so `[ ] % _ \` stay plain
 text. `literal` needs a non-blank `--subject-query` (otherwise exit 2 `usage_error`) and is not a
 filter by itself.
+
+`--include-total` adds `total_matches`, the exact matching-row count for the same filters before
+pagination. It does not change the Page; ask for it on the first Page only. Without the flag the
+field is absent and no count runs.
 
 Continue while `has_more` is true:
 

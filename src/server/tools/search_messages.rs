@@ -3,7 +3,9 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::db::{MailRepository, MessageRow, SearchParams, SubjectCriterion, SubjectMatch};
+use crate::db::{
+    MailRepository, MessagePage, MessageRow, SearchParams, SubjectCriterion, SubjectMatch,
+};
 use crate::error::MailMcpError;
 use crate::mail::EmlxLocator;
 use crate::mail::parse_emlx_without_attachment_content;
@@ -95,6 +97,9 @@ pub struct SearchMessagesInput {
     /// Include ~200 character body preview
     #[serde(default)]
     pub include_body_preview: bool,
+    /// Request the exact matching-row count for these Filters (default false)
+    #[serde(default)]
+    pub include_total: bool,
     /// How `subject_query` is matched: `tokens` (default) or `literal`
     #[serde(default)]
     pub subject_match: SubjectMatch,
@@ -113,6 +118,7 @@ impl From<SearchMessagesParams> for SearchMessagesInput {
             limit: p.limit,
             offset: p.offset,
             include_body_preview: p.include_body_preview,
+            include_total: false,
             subject_match: SubjectMatch::Tokens,
         }
     }
@@ -184,6 +190,67 @@ impl SearchMessagesResponse {
             next_offset,
             guidance: None,
             messages,
+        }
+    }
+}
+
+/// Wire response for `search_messages`, including the optional exact count.
+///
+/// This is the MCP and CLI response shape. [`SearchMessagesResponse`] remains
+/// the public Rust response without the count, so callers that construct it
+/// keep compiling.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct SearchMessagesOutput {
+    pub outcome: ResponseOutcome,
+    pub messages: Vec<SearchMessageResult>,
+    pub has_more: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_offset: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_matches: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guidance: Option<String>,
+}
+
+impl SearchMessagesOutput {
+    /// Build a not-found response, preserving a requested count.
+    fn not_found(guidance: impl Into<String>, total_matches: Option<u64>) -> Self {
+        Self {
+            outcome: ResponseOutcome::NotFound,
+            messages: Vec::new(),
+            has_more: false,
+            next_offset: None,
+            total_matches,
+            guidance: Some(guidance.into()),
+        }
+    }
+
+    /// Build a success response, preserving a requested count.
+    fn success(
+        messages: Vec<SearchMessageResult>,
+        has_more: bool,
+        next_offset: Option<u32>,
+        total_matches: Option<u64>,
+    ) -> Self {
+        Self {
+            outcome: ResponseOutcome::Success,
+            messages,
+            has_more,
+            next_offset,
+            total_matches,
+            guidance: None,
+        }
+    }
+}
+
+impl From<SearchMessagesOutput> for SearchMessagesResponse {
+    fn from(output: SearchMessagesOutput) -> Self {
+        Self {
+            outcome: output.outcome,
+            messages: output.messages,
+            has_more: output.has_more,
+            next_offset: output.next_offset,
+            guidance: output.guidance,
         }
     }
 }
@@ -469,13 +536,13 @@ fn build_not_found_guidance(params: &SearchMessagesInput) -> String {
         .to_string()
 }
 
-fn search_rows_with_subject_fallback(
+fn search_page_with_criterion(
     repo: &dyn MailRepository,
     params: &SearchMessagesInput,
     date_from_ts: Option<i64>,
     date_to_ts: Option<i64>,
     allowed_accounts: Option<&[String]>,
-) -> Result<Vec<MessageRow>, MailMcpError> {
+) -> Result<MessagePage, MailMcpError> {
     // The subject travels as a validated criterion, never as raw text: a
     // literal request must not be able to fall back onto the token path.
     let subject = SubjectCriterion::try_new(params.subject_match, params.subject_query.as_deref())?;
@@ -492,18 +559,20 @@ fn search_rows_with_subject_fallback(
         offset: params.offset,
     };
 
-    repo.search_messages_matching(search_params, subject.as_ref())
+    repo.search_messages_page(search_params, subject.as_ref(), params.include_total)
 }
 
-/// Internal implementation that uses the repository trait.
-/// This is the new architecture-aware implementation.
-pub async fn search_messages_with_input(
+/// Internal search implementation shared by the MCP and CLI entry points.
+///
+/// Returns [`SearchMessagesOutput`] so a requested exact count reaches the
+/// wire; [`search_messages_with_input`] adapts it to the public response type.
+pub async fn search_messages_with_options(
     config: &MailConfig,
     repo: Arc<dyn MailRepository>,
     _attachment_store: Arc<dyn crate::mail::AttachmentStore>,
     locator: &EmlxLocator<'_>,
     params: SearchMessagesInput,
-) -> Result<SearchMessagesResponse, MailMcpError> {
+) -> Result<SearchMessagesOutput, MailMcpError> {
     let total_started = Instant::now();
     let filters_description = describe_search_filters(&params);
     validate_params(&params).map_err(MailMcpError::Validation)?;
@@ -522,13 +591,15 @@ pub async fn search_messages_with_input(
 
     let sql_started = Instant::now();
 
-    let mut rows = search_rows_with_subject_fallback(
+    let page = search_page_with_criterion(
         &*repo,
         &params,
         date_from_ts,
         date_to_ts,
         config.allowed_account_ids(),
     )?;
+    let total_matches = page.total_matches;
+    let mut rows = page.rows;
     let sql_elapsed = sql_started.elapsed();
 
     let has_more = rows.len() > params.limit as usize;
@@ -549,9 +620,10 @@ pub async fn search_messages_with_input(
             total_started.elapsed().as_millis(),
             filters_description,
         );
-        return Ok(SearchMessagesResponse::not_found(build_not_found_guidance(
-            &params,
-        )));
+        return Ok(SearchMessagesOutput::not_found(
+            build_not_found_guidance(&params),
+            total_matches,
+        ));
     }
 
     let hydration_started = Instant::now();
@@ -595,11 +667,25 @@ pub async fn search_messages_with_input(
             ))
         })?)
     };
-    Ok(SearchMessagesResponse::success(
+    Ok(SearchMessagesOutput::success(
         messages,
         has_more,
         next_offset,
+        total_matches,
     ))
+}
+
+/// Adapt the internal output to the public [`SearchMessagesResponse`].
+pub async fn search_messages_with_input(
+    config: &MailConfig,
+    repo: Arc<dyn MailRepository>,
+    store: Arc<dyn crate::mail::AttachmentStore>,
+    locator: &EmlxLocator<'_>,
+    params: SearchMessagesInput,
+) -> Result<SearchMessagesResponse, MailMcpError> {
+    search_messages_with_options(config, repo, store, locator, params)
+        .await
+        .map(Into::into)
 }
 
 /// Run the tool from the public [`SearchMessagesParams`] shape.
@@ -613,7 +699,9 @@ pub async fn search_messages_with_repo(
     locator: &EmlxLocator<'_>,
     params: SearchMessagesParams,
 ) -> Result<SearchMessagesResponse, MailMcpError> {
-    search_messages_with_input(config, repo, store, locator, params.into()).await
+    search_messages_with_options(config, repo, store, locator, params.into())
+        .await
+        .map(Into::into)
 }
 
 /// Public async tool function for the MCP handler.
@@ -634,7 +722,7 @@ pub fn search_messages(
     config: &MailConfig,
     params: SearchMessagesParams,
 ) -> Result<SearchMessagesResponse, MailMcpError> {
-    run_search_sync(config, params.into())
+    search_messages_with_options_sync(config, params, SubjectMatch::Tokens, false).map(Into::into)
 }
 
 /// Public sync tool function for CLI usage with an explicit subject match mode.
@@ -648,15 +736,31 @@ pub fn search_messages_with_mode(
     params: SearchMessagesParams,
     subject_match: SubjectMatch,
 ) -> Result<SearchMessagesResponse, MailMcpError> {
+    search_messages_with_options_sync(config, params, subject_match, false).map(Into::into)
+}
+
+/// Public sync tool function for CLI usage with every search option.
+///
+/// # Errors
+///
+/// Returns [`MailMcpError::Validation`] when `literal` is requested without a
+/// non-blank `subject_query`.
+pub fn search_messages_with_options_sync(
+    config: &MailConfig,
+    params: SearchMessagesParams,
+    subject_match: SubjectMatch,
+    include_total: bool,
+) -> Result<SearchMessagesOutput, MailMcpError> {
     let mut input = SearchMessagesInput::from(params);
     input.subject_match = subject_match;
+    input.include_total = include_total;
     run_search_sync(config, input)
 }
 
 fn run_search_sync(
     config: &MailConfig,
     params: SearchMessagesInput,
-) -> Result<SearchMessagesResponse, MailMcpError> {
+) -> Result<SearchMessagesOutput, MailMcpError> {
     let db_path = config.envelope_db_path();
     let repo = Arc::new(crate::db::SqliteMailRepository::new(&db_path)?);
     let store = Arc::new(crate::mail::FilesystemAttachmentStore::new(
@@ -664,7 +768,7 @@ fn run_search_sync(
     ));
     let registry = crate::mail::CacheRegistry::new();
     let locator = EmlxLocator::new(&registry);
-    let future = search_messages_with_input(config, repo, store, &locator, params);
+    let future = search_messages_with_options(config, repo, store, &locator, params);
     match tokio::runtime::Handle::try_current() {
         Ok(handle) => tokio::task::block_in_place(|| handle.block_on(future)),
         Err(_) => tokio::runtime::Runtime::new().unwrap().block_on(future),

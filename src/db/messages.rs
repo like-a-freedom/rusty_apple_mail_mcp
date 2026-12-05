@@ -194,19 +194,21 @@ pub fn search_messages(
     search_messages_by_criterion(conn, subject.as_ref(), &filters)
 }
 
-/// Search messages with an explicit [`SubjectCriterion`] instead of raw text.
+/// The SQL predicate and bound values shared by the Page query and the count.
+struct SearchPredicate {
+    where_clause: String,
+    params: Vec<Box<dyn rusqlite::ToSql>>,
+}
+
+/// Build the WHERE clause every search query must use.
 ///
-/// `Literal` binds one `%`-wrapped, fully escaped LIKE pattern; `Tokens` keeps
-/// the historical tokenize-and-AND path.
-///
-/// # Errors
-///
-/// Returns [`MailMcpError::Sqlite`] if the query fails.
-pub fn search_messages_by_criterion(
+/// The Page query and the exact count both call this, so the two can never
+/// disagree about which rows are eligible.
+fn build_search_predicate(
     conn: &Connection,
     subject: Option<&SubjectCriterion>,
     filters: &SearchFilters<'_>,
-) -> Result<Vec<MessageRow>, MailMcpError> {
+) -> Result<SearchPredicate, MailMcpError> {
     let SearchFilters {
         date_from,
         date_to,
@@ -215,8 +217,7 @@ pub fn search_messages_by_criterion(
         account,
         allowed_accounts,
         mailbox,
-        limit,
-        offset,
+        ..
     } = *filters;
     let epoch_offset = detect_epoch_offset_seconds(conn)?;
 
@@ -296,6 +297,30 @@ pub fn search_messages_by_criterion(
         format!(" WHERE {}", conditions.join(" AND "))
     };
 
+    Ok(SearchPredicate {
+        where_clause,
+        params,
+    })
+}
+
+/// Search messages with an explicit [`SubjectCriterion`] instead of raw text.
+///
+/// `Literal` binds one `%`-wrapped, fully escaped LIKE pattern; `Tokens` keeps
+/// the historical tokenize-and-AND path.
+///
+/// # Errors
+///
+/// Returns [`MailMcpError::Sqlite`] if the query fails.
+pub fn search_messages_by_criterion(
+    conn: &Connection,
+    subject: Option<&SubjectCriterion>,
+    filters: &SearchFilters<'_>,
+) -> Result<Vec<MessageRow>, MailMcpError> {
+    let SearchPredicate {
+        where_clause,
+        mut params,
+    } = build_search_predicate(conn, subject, filters)?;
+
     let sql = format!(
         r#"
         SELECT
@@ -318,8 +343,8 @@ pub fn search_messages_by_criterion(
         "#
     );
 
-    params.push(Box::new(limit));
-    params.push(Box::new(offset));
+    params.push(Box::new(filters.limit));
+    params.push(Box::new(filters.offset));
 
     let param_refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(AsRef::as_ref).collect();
 
@@ -344,6 +369,73 @@ pub fn search_messages_by_criterion(
     }
 
     Ok(results)
+}
+
+/// Count the rows a Page would traverse, ignoring its limit and offset.
+///
+/// The count uses the same predicate builder as [`search_messages_by_criterion`],
+/// so the two cannot disagree. Duplicate RFC `Message-ID` headers still count as
+/// separate index rows; no deduplication happens here.
+///
+/// # Errors
+///
+/// Returns [`MailMcpError::Sqlite`] if the query fails.
+pub fn count_messages_by_criterion(
+    conn: &Connection,
+    subject: Option<&SubjectCriterion>,
+    filters: &SearchFilters<'_>,
+) -> Result<u64, MailMcpError> {
+    let SearchPredicate {
+        where_clause,
+        params,
+    } = build_search_predicate(conn, subject, filters)?;
+
+    let sql = format!(
+        r#"
+        SELECT COUNT(*)
+        FROM messages m
+        LEFT JOIN subjects s ON m.subject = s.ROWID
+        LEFT JOIN addresses a ON m.sender = a.ROWID
+        LEFT JOIN mailboxes mb ON m.mailbox = mb.ROWID
+        {where_clause}
+        "#
+    );
+
+    let param_refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(AsRef::as_ref).collect();
+    let count: i64 = conn
+        .prepare(&sql)?
+        .query_row(param_refs.as_slice(), |row| row.get(0))?;
+
+    Ok(u64::try_from(count).unwrap_or(0))
+}
+
+/// Run a Page query, optionally with an exact Corpus count, in one snapshot.
+///
+/// When `include_total` is true the count and the lookahead rows run inside one
+/// deferred read transaction, so a writer that commits between them cannot make
+/// the two describe different snapshots. The transaction closes before metadata
+/// hydration, so the connection lock is released early.
+///
+/// # Errors
+///
+/// Returns [`MailMcpError::Sqlite`] if a statement or the transaction fails.
+pub fn search_page_by_criterion(
+    conn: &mut Connection,
+    subject: Option<&SubjectCriterion>,
+    filters: &SearchFilters<'_>,
+    include_total: bool,
+) -> Result<(Vec<MessageRow>, Option<u64>), MailMcpError> {
+    if !include_total {
+        let rows = search_messages_by_criterion(conn, subject, filters)?;
+        return Ok((rows, None));
+    }
+
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
+    let total = count_messages_by_criterion(&tx, subject, filters)?;
+    let rows = search_messages_by_criterion(&tx, subject, filters)?;
+    tx.commit()?;
+
+    Ok((rows, Some(total)))
 }
 
 /// Returns `true` if the given email address exists in the normalized address table.
@@ -1121,6 +1213,219 @@ mod tests {
             .filter_map(|row| row.subject.as_deref())
             .collect();
         assert!(subjects.iter().any(|subject| subject.contains("ABC")));
+    }
+
+    /// Seed a standalone SQLite file with message rows for count/page tests.
+    ///
+    /// Each tuple is `(rowid, subject, mailbox_rowid, message_id_header)`. The
+    /// schema carries the joins the search query expects.
+    fn seed_counted_db(path: &std::path::Path, rows: &[(i64, &str, i64, &str)]) {
+        let conn = Connection::open(path).expect("open counted db");
+        conn.execute_batch(
+            r#"
+            CREATE TABLE subjects (ROWID INTEGER PRIMARY KEY, subject TEXT);
+            CREATE TABLE addresses (ROWID INTEGER PRIMARY KEY, address TEXT);
+            CREATE TABLE mailboxes (ROWID INTEGER PRIMARY KEY, url TEXT);
+            CREATE TABLE messages (
+                ROWID INTEGER PRIMARY KEY,
+                subject INTEGER,
+                sender INTEGER,
+                mailbox INTEGER,
+                date_sent INTEGER,
+                date_received INTEGER,
+                message_id TEXT,
+                global_message_id INTEGER
+            );
+            CREATE TABLE message_global_data (
+                ROWID INTEGER PRIMARY KEY,
+                message_id INTEGER,
+                message_id_header TEXT
+            );
+            INSERT INTO mailboxes VALUES
+                (1, 'imap://account-a/INBOX'),
+                (2, 'ews://account-b/Inbox');
+            "#,
+        )
+        .expect("counted schema");
+
+        for (rowid, subject, mailbox, header) in rows {
+            conn.execute(
+                "INSERT INTO subjects (ROWID, subject) VALUES (?1, ?2)",
+                params![rowid, subject],
+            )
+            .expect("subject");
+            conn.execute(
+                "INSERT INTO message_global_data (ROWID, message_id, message_id_header) VALUES (?1, ?1, ?2)",
+                params![rowid, header],
+            )
+            .expect("global data");
+            conn.execute(
+                "INSERT INTO messages (ROWID, subject, sender, mailbox, date_sent, date_received, message_id, global_message_id) \
+                 VALUES (?1, ?1, NULL, ?2, 0, 0, ?3, ?1)",
+                params![rowid, mailbox, header],
+            )
+            .expect("message");
+        }
+    }
+
+    #[test]
+    fn count_messages_by_criterion_counts_the_corpus_across_page_bounds() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("count.db");
+        seed_counted_db(
+            &path,
+            &[
+                // Two allowed rows share one RFC Message-ID: the count must
+                // still report index rows, not distinct headers.
+                (1, "Count Marker", 1, "<same@mail>"),
+                (2, "Count Marker", 1, "<same@mail>"),
+                (3, "Count Marker", 1, "<three@mail>"),
+                // One matching row sits outside the permitted account.
+                (4, "Count Marker", 2, "<four@mail>"),
+            ],
+        );
+
+        let conn = Connection::open(&path).expect("open db");
+        let subject = SubjectCriterion::Literal("Count Marker".to_string());
+        let first_page = SearchFilters {
+            limit: 2,
+            offset: 0,
+            ..Default::default()
+        };
+
+        assert_eq!(
+            count_messages_by_criterion(&conn, Some(&subject), &first_page).unwrap(),
+            4,
+            "the count covers the whole Corpus, not the Page"
+        );
+        assert_eq!(
+            search_messages_by_criterion(&conn, Some(&subject), &first_page)
+                .unwrap()
+                .len(),
+            2
+        );
+
+        let later_page = SearchFilters {
+            limit: 2,
+            offset: 3,
+            ..Default::default()
+        };
+        assert_eq!(
+            search_messages_by_criterion(&conn, Some(&subject), &later_page)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            count_messages_by_criterion(&conn, Some(&subject), &later_page).unwrap(),
+            4,
+            "an offset does not change the Corpus size"
+        );
+
+        let allowed = vec!["imap://account-a".to_string()];
+        let scoped = SearchFilters {
+            limit: 2,
+            offset: 0,
+            allowed_accounts: Some(&allowed),
+            ..Default::default()
+        };
+        assert_eq!(
+            count_messages_by_criterion(&conn, Some(&subject), &scoped).unwrap(),
+            3,
+            "the count applies the same account Scope as the Page"
+        );
+    }
+
+    #[test]
+    fn search_page_by_criterion_reports_an_exact_count() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("page.db");
+        seed_counted_db(
+            &path,
+            &[
+                (1, "Count Marker", 1, "<a@mail>"),
+                (2, "Count Marker", 1, "<b@mail>"),
+                (3, "Count Marker", 1, "<c@mail>"),
+            ],
+        );
+
+        let mut conn = Connection::open(&path).expect("open db");
+        let subject = SubjectCriterion::Literal("Count Marker".to_string());
+        let filters = SearchFilters {
+            limit: 2,
+            offset: 0,
+            ..Default::default()
+        };
+
+        let (rows, total) =
+            search_page_by_criterion(&mut conn, Some(&subject), &filters, true).unwrap();
+        assert_eq!(rows.len(), 2, "the Page honours its own limit");
+        assert_eq!(total, Some(3), "the count ignores the Page bounds");
+
+        let (rows, total) =
+            search_page_by_criterion(&mut conn, Some(&subject), &filters, false).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(total, None, "an ordinary Page skips the count");
+    }
+
+    #[test]
+    fn count_and_page_share_one_read_snapshot_under_a_writer() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("snapshot.db");
+        seed_counted_db(
+            &path,
+            &[
+                (1, "Snapshot Marker", 1, "<a@mail>"),
+                (2, "Snapshot Marker", 1, "<b@mail>"),
+                (3, "Snapshot Marker", 1, "<c@mail>"),
+            ],
+        );
+
+        let setup = Connection::open(&path).expect("open setup");
+        setup
+            .pragma_update(None, "journal_mode", "WAL")
+            .expect("enable WAL");
+        drop(setup);
+
+        let mut reader = Connection::open(&path).expect("open reader");
+        let writer = Connection::open(&path).expect("open writer");
+        let subject = SubjectCriterion::Literal("Snapshot Marker".to_string());
+        let filters = SearchFilters {
+            limit: 10,
+            offset: 0,
+            ..Default::default()
+        };
+
+        let tx = reader
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)
+            .expect("deferred read transaction");
+        let before = count_messages_by_criterion(&tx, Some(&subject), &filters).unwrap();
+
+        // A writer commits a fourth row after the reader's first statement.
+        writer
+            .execute_batch(
+                r#"
+                INSERT INTO subjects (ROWID, subject) VALUES (4, 'Snapshot Marker');
+                INSERT INTO message_global_data (ROWID, message_id, message_id_header)
+                    VALUES (4, 4, '<d@mail>');
+                INSERT INTO messages (ROWID, subject, sender, mailbox, date_sent, date_received, message_id, global_message_id)
+                    VALUES (4, 4, NULL, 1, 0, 0, '<d@mail>', 4);
+                "#,
+            )
+            .expect("writer commit");
+
+        let rows = search_messages_by_criterion(&tx, Some(&subject), &filters).unwrap();
+        tx.commit().expect("commit read transaction");
+
+        assert_eq!(before, 3);
+        assert_eq!(
+            rows.len(),
+            3,
+            "the Page must describe the same snapshot as the count"
+        );
+
+        let after = count_messages_by_criterion(&reader, Some(&subject), &filters).unwrap();
+        assert_eq!(after, 4, "the next call observes the committed row");
     }
 
     #[test]

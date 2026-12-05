@@ -6,9 +6,9 @@ use crate::error::MailMcpError;
 use crate::mail::{AttachmentStore, CacheRegistry, EmlxLocator, FilesystemAttachmentStore};
 use crate::server::tools::{
     GetAttachmentParams, GetAttachmentResponse, GetMessageParams, GetMessageResponse,
-    ListAccountsParams, ListAccountsResponse, SearchMessagesInput, SearchMessagesResponse,
+    ListAccountsParams, ListAccountsResponse, SearchMessagesInput, SearchMessagesOutput,
     get_attachment_content as tool_get_attachment, get_message as tool_get_message,
-    list_accounts as tool_list_accounts, search_messages_with_input as tool_search_messages_input,
+    list_accounts as tool_list_accounts, search_messages_with_options as tool_search_messages,
 };
 use rmcp::{
     ErrorData as McpError, ServerHandler,
@@ -153,12 +153,13 @@ impl MailMcpServer {
     #[must_use]
     pub fn tool_definitions() -> Vec<Tool> {
         vec![
-            Self::read_only_tool::<SearchMessagesInput, SearchMessagesResponse>(
+            Self::read_only_tool::<SearchMessagesInput, SearchMessagesOutput>(
                 "search_messages",
                 "Search Apple Mail by subject, date, sender, participant, account, or mailbox. \
                  Returns id/subject/from/date/mailbox per result. At least one filter required \
                  (subject_match alone is not one). limit must be 1-100 (default 20). \
-                 subject_match: tokens (default) or literal.",
+                 subject_match: tokens (default) or literal. include_total adds \
+                 total_matches (exact rows).",
             ),
             Self::read_only_tool::<ListAccountsParams, ListAccountsResponse>(
                 "list_accounts",
@@ -188,7 +189,7 @@ impl MailMcpServer {
             "search_messages" => {
                 let params: SearchMessagesInput = serde_json::from_value(Value::Object(arguments))
                     .map_err(|e| McpError::invalid_params(e.to_string(), None))?;
-                let response = tool_search_messages_input(
+                let response = tool_search_messages(
                     self.config.as_ref(),
                     self.repo.clone(),
                     self.attachment_store.clone(),
@@ -231,7 +232,8 @@ impl ServerHandler for MailMcpServer {
                  Filter = per-call search constraint (search --account). \
                  Partial/not_found responses include guidance; search limit is 1-100 \
                  (default 20); subject_query matches as tokens by default, \
-                 subject_match=literal keeps the query verbatim. A not_found at a nonzero offset closes the traversal: \
+                 subject_match=literal keeps the query verbatim; include_total=true adds \
+                 total_matches, the exact matching-row count. A not_found at a nonzero offset closes the traversal: \
                  restart at offset 0 with the same Filters instead of broadening. \
                  Restart at offset 0 on revision mismatch.",
             )
@@ -595,6 +597,115 @@ mod tests {
             published,
             ["tokens", "literal"],
             "the schema must publish both match modes: {schema}"
+        );
+    }
+
+    #[test]
+    fn search_schema_advertises_the_optional_total() {
+        let tools = MailMcpServer::tool_definitions();
+        let search_messages = tools
+            .iter()
+            .find(|tool| tool.name == "search_messages")
+            .expect("search_messages tool");
+        let schema = serde_json::to_value(search_messages).expect("serialize tool");
+
+        assert_eq!(
+            schema["inputSchema"]["properties"]["include_total"]["type"],
+            json!("boolean"),
+            "the input schema must publish include_total: {schema}"
+        );
+        assert!(
+            schema["outputSchema"]["properties"]
+                .get("total_matches")
+                .is_some(),
+            "the output schema must publish total_matches: {schema}"
+        );
+    }
+
+    /// Build a config whose index holds a counted Corpus: three rows in one
+    /// account and one in another, all matching `Count Marker`.
+    fn create_counted_config() -> (tempfile::TempDir, MailConfig) {
+        let temp_dir = tempfile::TempDir::new().expect("temp dir");
+        let mail_directory = temp_dir.path().to_path_buf();
+        let mail_version = "V10".to_string();
+        let db_dir = mail_directory.join(&mail_version).join("MailData");
+        std::fs::create_dir_all(&db_dir).expect("mail data dir");
+        let db_path = db_dir.join("Envelope Index");
+        let conn = rusqlite::Connection::open(&db_path).expect("create db");
+        conn.execute_batch(
+            r#"
+            CREATE TABLE subjects (ROWID INTEGER PRIMARY KEY, subject TEXT);
+            CREATE TABLE addresses (ROWID INTEGER PRIMARY KEY, address TEXT);
+            CREATE TABLE mailboxes (ROWID INTEGER PRIMARY KEY, url TEXT);
+            CREATE TABLE summaries (ROWID INTEGER PRIMARY KEY, summary TEXT);
+            CREATE TABLE attachments (ROWID INTEGER PRIMARY KEY, message INTEGER, attachment_id TEXT, name TEXT);
+            CREATE TABLE messages (
+                ROWID INTEGER PRIMARY KEY,
+                subject INTEGER,
+                sender INTEGER,
+                mailbox INTEGER,
+                summary INTEGER,
+                date_sent INTEGER,
+                date_received INTEGER,
+                message_id TEXT,
+                global_message_id INTEGER
+            );
+            CREATE TABLE message_global_data (ROWID INTEGER PRIMARY KEY, message_id INTEGER, message_id_header TEXT);
+            INSERT INTO mailboxes VALUES (1, 'imap://account-a/INBOX'), (2, 'ews://account-b/Inbox');
+            INSERT INTO subjects VALUES (301, 'Count Marker'), (302, 'Count Marker'),
+                (303, 'Count Marker'), (304, 'Count Marker');
+            INSERT INTO message_global_data VALUES (301, 301, '<dup@mail>'),
+                (302, 302, '<dup@mail>'), (303, 303, '<third@mail>'), (304, 304, '<outside@mail>');
+            INSERT INTO messages VALUES (301, 301, NULL, 1, NULL, 700000000, 700000000, '<dup@mail>', 301);
+            INSERT INTO messages VALUES (302, 302, NULL, 1, NULL, 700000001, 700000001, '<dup@mail>', 302);
+            INSERT INTO messages VALUES (303, 303, NULL, 1, NULL, 700000002, 700000002, '<third@mail>', 303);
+            INSERT INTO messages VALUES (304, 304, NULL, 2, NULL, 700000003, 700000003, '<outside@mail>', 304);
+            "#,
+        )
+        .expect("seed counted schema");
+        drop(conn);
+
+        let config = MailConfig::new(mail_directory, mail_version, None, HashMap::new(), None)
+            .expect("config");
+        (temp_dir, config)
+    }
+
+    #[tokio::test]
+    async fn call_tool_by_name_search_messages_returns_the_requested_total() {
+        let (_temp_dir, config) = create_counted_config();
+        let server = MailMcpServer::new(config).expect("server creation");
+
+        let mut args = Map::new();
+        args.insert("subject_query".to_string(), json!("Count Marker"));
+        args.insert("limit".to_string(), json!(2));
+        args.insert("include_total".to_string(), json!(true));
+
+        let result = server
+            .call_tool_by_name("search_messages", args)
+            .await
+            .expect("counted search");
+        let value = result.structured_content.expect("structured content");
+
+        assert_eq!(
+            value["total_matches"],
+            json!(4),
+            "the count spans the Corpus, not the Page: {value}"
+        );
+        assert_eq!(value["messages"].as_array().expect("messages").len(), 2);
+        assert_eq!(value["has_more"], json!(true));
+
+        // The same request without the flag omits the field.
+        let mut args = Map::new();
+        args.insert("subject_query".to_string(), json!("Count Marker"));
+        args.insert("limit".to_string(), json!(2));
+        let result = server
+            .call_tool_by_name("search_messages", args)
+            .await
+            .expect("ordinary search");
+        let value = result.structured_content.expect("structured content");
+        assert!(
+            value.get("total_matches").is_none(),
+            "an ordinary request must not carry a count: {value}"
         );
     }
 
