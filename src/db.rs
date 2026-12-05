@@ -14,7 +14,8 @@ pub use epoch::COREDATA_EPOCH_OFFSET;
 pub use epoch::detect_epoch_offset_seconds;
 pub use mailboxes::{count_messages_in_mailbox, list_mailboxes};
 pub use messages::{
-    MessageRow, address_exists, get_message_by_id, get_recipients, search_messages, tokenize,
+    MessageRow, SubjectCriterion, SubjectMatch, address_exists, get_message_by_id, get_recipients,
+    search_messages, tokenize,
 };
 #[cfg(test)]
 pub use repository::FakeMailRepository;

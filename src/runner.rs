@@ -3,12 +3,12 @@
 use std::sync::Once;
 
 use anyhow::Result;
-use clap::Parser;
 use rmcp::ServiceExt;
 use tracing_subscriber::EnvFilter;
 
+use crate::cli::Cli;
+use crate::cli::Command;
 use crate::cli::execution;
-use crate::cli::{Cli, Command};
 use crate::config::{MailConfig, MailConfigBuilder, MailConfigOverrides};
 use crate::error::MailMcpError;
 use crate::server::MailMcpServer;
@@ -41,30 +41,40 @@ fn init_tracing(log_level: Option<&str>) {
 /// All startup logic is centralized here for testability.
 pub async fn run() -> Result<()> {
     let used_legacy_scope_account = legacy_scope_account_used(std::env::args_os());
-    let cli = Cli::parse();
-    let overrides = config_overrides(&cli);
+    let parsed = crate::cli::parse();
+    let overrides = config_overrides(&parsed.cli);
+    let search_options = parsed.search;
 
-    match cli.command {
+    match parsed.cli.command {
         // The skills command serves bundled documentation and must work without
         // a configured mail directory, so it never builds a configuration.
         Some(Command::Skills(args)) => {
             init_tracing(None);
             warn_legacy_scope_account(used_legacy_scope_account);
-            std::process::exit(i32::from(execution::execute_skills(&args, cli.pretty)));
+            std::process::exit(i32::from(execution::execute_skills(
+                &args,
+                parsed.cli.pretty,
+            )));
         }
         Some(Command::ListAccounts(args)) => {
             let config = start_config(&overrides, used_legacy_scope_account);
             let exit = execution::execute(
                 || crate::cli::commands::list_accounts(&config, args.include_mailboxes),
-                cli.pretty,
+                parsed.cli.pretty,
             );
             std::process::exit(i32::from(exit));
         }
         Some(Command::Search(args)) => {
             let config = start_config(&overrides, used_legacy_scope_account);
             let exit = execution::execute(
-                || crate::cli::commands::search_messages(&config, args),
-                cli.pretty,
+                || {
+                    crate::cli::commands::search_messages(
+                        &config,
+                        args,
+                        search_options.subject_match,
+                    )
+                },
+                parsed.cli.pretty,
             );
             std::process::exit(i32::from(exit));
         }
@@ -72,7 +82,7 @@ pub async fn run() -> Result<()> {
             let config = start_config(&overrides, used_legacy_scope_account);
             let exit = execution::execute(
                 || crate::cli::commands::get_message(&config, args),
-                cli.pretty,
+                parsed.cli.pretty,
             );
             std::process::exit(i32::from(exit));
         }
@@ -80,7 +90,7 @@ pub async fn run() -> Result<()> {
             let config = start_config(&overrides, used_legacy_scope_account);
             let exit = execution::execute(
                 || crate::cli::commands::get_attachment(&config, args),
-                cli.pretty,
+                parsed.cli.pretty,
             );
             std::process::exit(i32::from(exit));
         }
@@ -172,6 +182,7 @@ mod tests {
     use super::*;
     use crate::cli::Cli;
     use crate::error::MailMcpError;
+    use clap::Parser;
     use std::ffi::OsString;
     use std::path::Path;
     use tempfile::TempDir;

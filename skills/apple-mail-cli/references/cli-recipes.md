@@ -38,10 +38,16 @@ Done when: every selector you use later came from `list-accounts` output or from
 rusty_apple_mail_mcp search --subject-query "invoice" --limit 20
 rusty_apple_mail_mcp search --sender "person@example.com" --date-from "2026-01-01" --limit 100
 rusty_apple_mail_mcp search --participant "person@example.com" --mailbox "Sent%20Items"
+rusty_apple_mail_mcp search --subject-match literal --subject-query "[OVERTIME] update"
 ```
 
 `--limit` must be 1–100 (default 20). Rows that share a receive time page in descending row ID order,
 so an unchanged index travels the same way on every run.
+
+`--subject-match` is `tokens` (default) or `literal`. Tokens split the query and ignore punctuation
+and spacing. `literal` matches the stored subject as one exact substring, so `[ ] % _ \` stay plain
+text. `literal` needs a non-blank `--subject-query` (otherwise exit 2 `usage_error`) and is not a
+filter by itself.
 
 Continue while `has_more` is true:
 

@@ -3,6 +3,7 @@
 //! These cover the data commands, so a change to the dispatch order in
 //! `runner.rs` cannot silently break them.
 
+mod shell;
 mod support;
 
 use std::process::Command;
@@ -340,5 +341,363 @@ fn search_when_continuation_is_empty_then_guides_without_claiming_no_matches() {
     assert!(
         !guidance.to_lowercase().contains("broaden"),
         "an empty continuation must not ask the caller to broaden: {guidance}"
+    );
+}
+
+/// Seed subjects that separate literal substring matching from token matching:
+/// a bracketed marker and its unbracketed near-match, LIKE metacharacters with
+/// misleading near-matches, and a double-space subject.
+///
+/// The temporary directory stays alive as long as the returned value does.
+fn seed_literal_markers() -> (TempDir, String, String) {
+    let (temp_dir, config) = make_test_config();
+    {
+        let conn = rusqlite::Connection::open(config.envelope_db_path()).expect("open index");
+        let subjects: [(i64, &str); 10] = [
+            (201, "[OVERTIME] update"),
+            (202, "Overtime update"),
+            (203, "Q4 100% target"),
+            (204, "Q4 100 target"),
+            (205, "x a_b y"),
+            (206, "x aZb y"),
+            (207, "note back\\slash done"),
+            (208, "note backslash done"),
+            (209, "double  space marker"),
+            (210, "double space marker"),
+        ];
+        for (rowid, subject) in subjects {
+            conn.execute(
+                "INSERT INTO subjects (ROWID, subject) VALUES (?1, ?2)",
+                rusqlite::params![rowid, subject],
+            )
+            .expect("seed subject");
+            conn.execute(
+                "INSERT INTO messages (ROWID, subject, sender, mailbox, date_sent, date_received, message_id) \
+                 VALUES (?1, ?2, 1, 1, 700000000, 700000000, ?3)",
+                rusqlite::params![rowid, rowid, format!("<marker{rowid}@mail>")],
+            )
+            .expect("seed message");
+        }
+    }
+    let mail_directory = config.mail_directory.display().to_string();
+    let mail_version = config.mail_version.clone();
+    (temp_dir, mail_directory, mail_version)
+}
+
+/// Run `search` with the given arguments and return the parsed JSON response.
+fn run_search(mail_directory: &str, mail_version: &str, extra: &[&str]) -> serde_json::Value {
+    let mut args = vec![
+        "--mail-directory",
+        mail_directory,
+        "--mail-version",
+        mail_version,
+        "search",
+    ];
+    args.extend_from_slice(extra);
+    let output = cli().args(&args).output().expect("run cli");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "search should exit zero: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    serde_json::from_str(stdout.trim()).expect("json output")
+}
+
+/// Run `search` with arguments that are expected to fail, and return the JSON
+/// error envelope written to stderr.
+fn run_search_failure(
+    mail_directory: &str,
+    mail_version: &str,
+    extra: &[&str],
+) -> serde_json::Value {
+    let mut args = vec![
+        "--mail-directory",
+        mail_directory,
+        "--mail-version",
+        mail_version,
+        "search",
+    ];
+    args.extend_from_slice(extra);
+    let output = cli().args(&args).output().expect("run cli");
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "search should exit two: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.stdout.is_empty(),
+        "a failed search writes nothing to stdout"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let last = stderr.lines().last().expect("error line");
+    serde_json::from_str(last).expect("json error envelope")
+}
+
+/// Run `search --subject-query <query>` with an optional `--subject-match`
+/// mode and return the parsed JSON response.
+fn run_marker_search(
+    mail_directory: &str,
+    mail_version: &str,
+    query: &str,
+    mode: Option<&str>,
+) -> serde_json::Value {
+    let mut args = vec!["--subject-query", query];
+    if let Some(mode) = mode {
+        args.extend(["--subject-match", mode]);
+    }
+    run_search(mail_directory, mail_version, &args)
+}
+
+#[test]
+fn search_when_literal_marker_is_requested_then_preserves_brackets() {
+    // Literal mode keeps the punctuation of the marker instead of splitting it
+    // into tokens, so only the bracketed subject matches. Token/default mode
+    // still splits the marker and therefore also matches the near-row.
+    let (_temp_dir, mail_directory, mail_version) = seed_literal_markers();
+
+    let literal = run_marker_search(
+        &mail_directory,
+        &mail_version,
+        "[OVERTIME] update",
+        Some("literal"),
+    );
+    assert_eq!(
+        message_ids(&literal),
+        ["201"],
+        "literal mode must keep the brackets: {literal}"
+    );
+
+    // SQLite's LIKE is ASCII case-insensitive by default, so the lowercase
+    // spelling of the marker matches the same stored subject.
+    let lower = run_marker_search(
+        &mail_directory,
+        &mail_version,
+        "[overtime] update",
+        Some("literal"),
+    );
+    assert_eq!(
+        message_ids(&lower),
+        ["201"],
+        "literal matching must be ASCII case-insensitive: {lower}"
+    );
+
+    let tokens = run_marker_search(&mail_directory, &mail_version, "[OVERTIME] update", None);
+    let mut token_ids = message_ids(&tokens);
+    token_ids.sort_unstable();
+    assert_eq!(
+        token_ids,
+        ["201", "202"],
+        "token/default mode must still match the unbracketed near-row: {tokens}"
+    );
+
+    // Nonblank whitespace inside the query is preserved, not collapsed: the
+    // double-space subject matches only the double-space query.
+    let spaced = run_marker_search(
+        &mail_directory,
+        &mail_version,
+        "double  space",
+        Some("literal"),
+    );
+    assert_eq!(
+        message_ids(&spaced),
+        ["209"],
+        "literal mode must preserve the double space: {spaced}"
+    );
+}
+
+#[test]
+fn search_when_literal_contains_like_specials_then_matches_only_exact_text() {
+    // `%`, `_` and `\` are LIKE metacharacters. Literal mode must treat them
+    // as plain text instead of letting them widen the match to a near-row.
+    let (_temp_dir, mail_directory, mail_version) = seed_literal_markers();
+
+    let percent = run_marker_search(&mail_directory, &mail_version, "100%", Some("literal"));
+    assert_eq!(
+        message_ids(&percent),
+        ["203"],
+        "an unescaped % would also match the near-row without the percent: {percent}"
+    );
+
+    let underscore = run_marker_search(&mail_directory, &mail_version, "a_b", Some("literal"));
+    assert_eq!(
+        message_ids(&underscore),
+        ["205"],
+        "an unescaped _ would also match the near-row with any single character: {underscore}"
+    );
+
+    let backslash = run_marker_search(
+        &mail_directory,
+        &mail_version,
+        "back\\slash",
+        Some("literal"),
+    );
+    assert_eq!(
+        message_ids(&backslash),
+        ["207"],
+        "an unescaped \\ would not match the stored backslash: {backslash}"
+    );
+}
+
+#[test]
+fn search_when_literal_has_no_nonblank_subject_then_rejects_input() {
+    let (_temp_dir, mail_directory, mail_version) = seed_mail();
+
+    // The match mode is not a Filter, so a literal request on its own still
+    // fails the required-Filter rule.
+    let missing = run_search_failure(
+        &mail_directory,
+        &mail_version,
+        &["--subject-match", "literal"],
+    );
+    assert_eq!(missing["error_kind"], "missing_filter", "{missing}");
+
+    // An empty or whitespace-only subject can never become a literal match:
+    // degrading it to tokens would silently widen the search.
+    for blank in ["", "   ", "\t "] {
+        let rejected = run_search_failure(
+            &mail_directory,
+            &mail_version,
+            &["--subject-match", "literal", "--subject-query", blank],
+        );
+        assert_eq!(
+            rejected["error_kind"], "usage_error",
+            "blank {blank:?} must be rejected: {rejected}"
+        );
+        assert!(
+            rejected["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("literal"),
+            "the rejection must name the literal mode: {rejected}"
+        );
+    }
+
+    // An unknown mode never reaches the query layer.
+    let unknown = cli()
+        .args([
+            "--mail-directory",
+            &mail_directory,
+            "--mail-version",
+            &mail_version,
+            "search",
+            "--subject-query",
+            "Q3",
+            "--subject-match",
+            "fuzzy",
+        ])
+        .output()
+        .expect("run cli");
+    assert_eq!(unknown.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&unknown.stderr);
+    assert!(
+        stderr.contains("fuzzy"),
+        "an unknown mode must be reported back: {stderr}"
+    );
+}
+
+#[test]
+fn search_when_literal_is_combined_with_other_filters_then_ands_them() {
+    let (_temp_dir, mail_directory, mail_version) = seed_mail();
+
+    // Every Filter must hold: only message 1 sits in this account's mailbox
+    // with this subject.
+    let matched = run_search(
+        &mail_directory,
+        &mail_version,
+        &[
+            "--subject-match",
+            "literal",
+            "--subject-query",
+            "Q3 Review",
+            "--mailbox",
+            "account-a",
+        ],
+    );
+    assert_eq!(message_ids(&matched), ["1"], "{matched}");
+
+    // The subject still matches message 1, but the mailbox Filter points at
+    // the other account: the traversal closes instead of widening to the
+    // matching subject.
+    let excluded = run_search(
+        &mail_directory,
+        &mail_version,
+        &[
+            "--subject-match",
+            "literal",
+            "--subject-query",
+            "Q3 Review",
+            "--mailbox",
+            "ews",
+        ],
+    );
+    assert_eq!(
+        excluded["outcome"].as_str(),
+        Some("not_found"),
+        "mailbox Filters must AND with a literal subject: {excluded}"
+    );
+    assert!(message_ids(&excluded).is_empty(), "{excluded}");
+}
+
+#[test]
+fn search_help_documents_the_subject_match_mode() {
+    let output = cli().args(["search", "--help"]).output().expect("run cli");
+    assert_eq!(output.status.code(), Some(0));
+    let help = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        help.contains("--subject-match"),
+        "the runtime search help must document --subject-match: {help}"
+    );
+    assert!(
+        help.contains("literal"),
+        "the runtime search help must document the literal mode: {help}"
+    );
+}
+
+#[test]
+fn search_executes_the_documented_literal_recipe() {
+    // The skill document is the contract an installed agent actually reads, so
+    // the test runs the recipe it documents rather than a private copy.
+    let (_temp_dir, mail_directory, mail_version) = seed_literal_markers();
+
+    let recipes = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("skills/apple-mail-cli/references/cli-recipes.md"),
+    )
+    .expect("read cli-recipes");
+    let recipe = recipes
+        .lines()
+        .map(str::trim)
+        .find(|line| line.contains("--subject-match literal"))
+        .expect("the skill documents a literal recipe");
+    let recipe_args = shell::shell_arguments(recipe);
+    assert_eq!(
+        recipe_args.first().map(String::as_str),
+        Some("rusty_apple_mail_mcp"),
+        "the recipe must invoke the documented binary: {recipe}"
+    );
+
+    let mut args = vec![
+        "--mail-directory".to_string(),
+        mail_directory,
+        "--mail-version".to_string(),
+        mail_version,
+    ];
+    args.extend(recipe_args.into_iter().skip(1));
+    let output = cli().args(&args).output().expect("run cli");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "the documented recipe must succeed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let page: serde_json::Value = serde_json::from_str(stdout.trim()).expect("json output");
+    assert_eq!(
+        message_ids(&page),
+        ["201"],
+        "the documented literal recipe must match only the bracketed subject: {page}"
     );
 }

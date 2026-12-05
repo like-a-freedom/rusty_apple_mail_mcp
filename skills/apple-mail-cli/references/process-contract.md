@@ -32,7 +32,8 @@ Done when: you branch on the category instead of treating every non-zero exit as
 A structured error carries `error_kind`, `message`, and `guidance`.
 
 - Fix bad parameters directly when the kind says the arguments are wrong. `bad_limit` covers a
-  `--limit` outside 1–100, including `0`.
+  `--limit` outside 1–100, including `0`. `usage_error` covers `--subject-match literal` with a
+  missing, empty, or whitespace-only `--subject-query`: literal matching never falls back to tokens.
 - Broaden the query only after `outcome: "not_found"` on a first Page (offset 0) proves the current
   evidence path failed. A `not_found` at a nonzero offset closes the traversal: restart at offset 0
   with the same filters instead.

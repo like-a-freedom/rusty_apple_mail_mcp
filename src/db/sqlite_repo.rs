@@ -4,7 +4,10 @@ use crate::db::accounts::AccountRow;
 use crate::db::connection::open_readonly;
 use crate::db::epoch::detect_epoch_offset_seconds;
 use crate::db::mailboxes::{count_messages_in_mailbox, list_mailboxes};
-use crate::db::messages::{MessageRow, get_message_by_id, get_recipients, search_messages};
+use crate::db::messages::{
+    MessageRow, SearchFilters, SubjectCriterion, get_message_by_id, get_recipients,
+    search_messages_by_criterion,
+};
 use crate::db::{MailRepository, MessageMetadata, SearchParams};
 use crate::error::MailMcpError;
 use rusqlite::Connection;
@@ -56,20 +59,36 @@ impl SqliteMailRepository {
 
 impl MailRepository for SqliteMailRepository {
     fn search_messages(&self, params: SearchParams) -> Result<Vec<MessageRow>, MailMcpError> {
+        self.search_messages_matching(params, None)
+    }
+
+    fn search_messages_matching(
+        &self,
+        params: SearchParams,
+        subject: Option<&SubjectCriterion>,
+    ) -> Result<Vec<MessageRow>, MailMcpError> {
+        // An explicit criterion supersedes the raw subject text in `params`.
+        let from_params = match subject {
+            Some(_) => None,
+            None => params
+                .subject_query
+                .as_deref()
+                .map(|text| SubjectCriterion::Tokens(text.to_string())),
+        };
+        let criterion = subject.or(from_params.as_ref());
+        let filters = SearchFilters {
+            date_from: params.date_from,
+            date_to: params.date_to,
+            sender: params.sender.as_deref(),
+            participant: params.participant.as_deref(),
+            account: params.account.as_deref(),
+            allowed_accounts: params.allowed_accounts.as_deref(),
+            mailbox: params.mailbox.as_deref(),
+            limit: params.limit,
+            offset: params.offset,
+        };
         let conn = self.conn.lock().unwrap();
-        search_messages(
-            &conn,
-            params.subject_query.as_deref(),
-            params.date_from,
-            params.date_to,
-            params.sender.as_deref(),
-            params.participant.as_deref(),
-            params.account.as_deref(),
-            params.allowed_accounts.as_deref(),
-            params.mailbox.as_deref(),
-            params.limit,
-            params.offset,
-        )
+        search_messages_by_criterion(&conn, criterion, &filters)
     }
 
     fn get_message(&self, id: i64) -> Result<Option<MessageRow>, MailMcpError> {

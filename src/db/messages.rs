@@ -5,6 +5,8 @@
 //! date filters accordingly.
 
 use rusqlite::{Connection, Row, params, types::ValueRef};
+use schemars::JsonSchema;
+use serde::Deserialize;
 
 use crate::error::MailMcpError;
 
@@ -54,6 +56,70 @@ fn escape_like(token: &str) -> String {
     token.replace('%', "\\%").replace('_', "\\_")
 }
 
+/// Escape a literal subject so `\`, `%` and `_` reach LIKE as plain text.
+///
+/// Unlike [`escape_like`], the backslash itself is escaped too: a literal query
+/// has to survive exactly one pass through the pattern.
+fn escape_like_literal(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped
+}
+
+/// How `subject_query` is matched against the stored subject.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SubjectMatch {
+    /// Split the query into tokens; punctuation and spacing are ignored.
+    #[default]
+    Tokens,
+    /// Match the whole query as one literal, ASCII case-insensitive substring.
+    Literal,
+}
+
+/// A validated subject criterion handed to the query layer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SubjectCriterion {
+    /// Tokenized text; every token must appear in the subject.
+    Tokens(String),
+    /// One literal substring, matched exactly as stored text.
+    Literal(String),
+}
+
+impl SubjectCriterion {
+    /// Build a criterion from a match mode and the raw query text.
+    ///
+    /// `Tokens` with no text keeps the historical "no subject filter" behavior.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MailMcpError::Validation`] when `Literal` is requested without
+    /// a non-blank `subject_query`, so a literal search can never silently
+    /// degrade into a token search.
+    pub fn try_new(
+        match_mode: SubjectMatch,
+        text: Option<&str>,
+    ) -> Result<Option<Self>, MailMcpError> {
+        match match_mode {
+            SubjectMatch::Tokens => Ok(text.map(|value| Self::Tokens(value.to_string()))),
+            SubjectMatch::Literal => {
+                let value = text.unwrap_or_default();
+                if value.trim().is_empty() {
+                    return Err(MailMcpError::Validation(
+                        "subject_match \"literal\" requires a non-blank subject_query.".to_string(),
+                    ));
+                }
+                Ok(Some(Self::Literal(value.to_string())))
+            }
+        }
+    }
+}
+
 /// Split a subject query into searchable alphanumeric tokens.
 #[must_use]
 pub fn tokenize(input: &str) -> Vec<String> {
@@ -63,6 +129,32 @@ pub fn tokenize(input: &str) -> Vec<String> {
         .filter(|token| token.len() >= 3)
         .map(str::to_owned)
         .collect()
+}
+
+/// Resolved Filters and Page bounds for a message search.
+///
+/// Grouping them keeps the query arity small and lets the same values feed the
+/// Page query and any later count query.
+#[derive(Debug, Clone, Default)]
+pub struct SearchFilters<'a> {
+    /// Inclusive lower bound on the receive date, in Unix seconds.
+    pub date_from: Option<i64>,
+    /// Inclusive upper bound on the receive date, in Unix seconds.
+    pub date_to: Option<i64>,
+    /// Exact sender address.
+    pub sender: Option<&'a str>,
+    /// Exact recipient (To/CC) address.
+    pub participant: Option<&'a str>,
+    /// Exact account filter (`<scheme>://<uuid>`).
+    pub account: Option<&'a str>,
+    /// Startup Scope: allowed account URL prefixes.
+    pub allowed_accounts: Option<&'a [String]>,
+    /// Mailbox URL substring.
+    pub mailbox: Option<&'a str>,
+    /// Maximum rows to return.
+    pub limit: u32,
+    /// Rows to skip.
+    pub offset: u32,
 }
 
 /// Search messages by subject, sender, date range, participant, account, and mailbox.
@@ -87,24 +179,71 @@ pub fn search_messages(
     limit: u32,
     offset: u32,
 ) -> Result<Vec<MessageRow>, MailMcpError> {
+    let subject = subject_query.map(|text| SubjectCriterion::Tokens(text.to_string()));
+    let filters = SearchFilters {
+        date_from,
+        date_to,
+        sender,
+        participant,
+        account,
+        allowed_accounts,
+        mailbox,
+        limit,
+        offset,
+    };
+    search_messages_by_criterion(conn, subject.as_ref(), &filters)
+}
+
+/// Search messages with an explicit [`SubjectCriterion`] instead of raw text.
+///
+/// `Literal` binds one `%`-wrapped, fully escaped LIKE pattern; `Tokens` keeps
+/// the historical tokenize-and-AND path.
+///
+/// # Errors
+///
+/// Returns [`MailMcpError::Sqlite`] if the query fails.
+pub fn search_messages_by_criterion(
+    conn: &Connection,
+    subject: Option<&SubjectCriterion>,
+    filters: &SearchFilters<'_>,
+) -> Result<Vec<MessageRow>, MailMcpError> {
+    let SearchFilters {
+        date_from,
+        date_to,
+        sender,
+        participant,
+        account,
+        allowed_accounts,
+        mailbox,
+        limit,
+        offset,
+    } = *filters;
     let epoch_offset = detect_epoch_offset_seconds(conn)?;
 
     let mut conditions: Vec<String> = Vec::new();
     let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
 
-    if let Some(subject) = subject_query {
-        let tokens = tokenize(subject);
-        if tokens.is_empty() {
-            conditions.push("s.subject LIKE ? ESCAPE '\\'".to_string());
-            params.push(Box::new(format!("%{}%", escape_like(subject))));
-        } else {
-            let mut sorted_tokens = tokens;
-            sorted_tokens.sort_by_key(|token| std::cmp::Reverse(token.len()));
-            sorted_tokens.truncate(5);
+    if let Some(subject) = subject {
+        match subject {
+            SubjectCriterion::Tokens(text) => {
+                let tokens = tokenize(text);
+                if tokens.is_empty() {
+                    conditions.push("s.subject LIKE ? ESCAPE '\\'".to_string());
+                    params.push(Box::new(format!("%{}%", escape_like(text))));
+                } else {
+                    let mut sorted_tokens = tokens;
+                    sorted_tokens.sort_by_key(|token| std::cmp::Reverse(token.len()));
+                    sorted_tokens.truncate(5);
 
-            for token in &sorted_tokens {
+                    for token in &sorted_tokens {
+                        conditions.push("s.subject LIKE ? ESCAPE '\\'".to_string());
+                        params.push(Box::new(format!("%{}%", escape_like(token))));
+                    }
+                }
+            }
+            SubjectCriterion::Literal(text) => {
                 conditions.push("s.subject LIKE ? ESCAPE '\\'".to_string());
-                params.push(Box::new(format!("%{}%", escape_like(token))));
+                params.push(Box::new(format!("%{}%", escape_like_literal(text))));
             }
         }
     }
@@ -449,6 +588,105 @@ mod tests {
         .unwrap();
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].subject, Some("Q3 Review".to_string()));
+    }
+
+    #[test]
+    fn search_by_literal_subject_ands_with_account_and_mailbox() {
+        // Two accounts hold the same literal subject, so only the other
+        // Filters can separate them.
+        let conn = Connection::open_in_memory().expect("in-memory sqlite");
+        conn.execute_batch(
+            r#"
+            CREATE TABLE subjects (ROWID INTEGER PRIMARY KEY, subject TEXT);
+            CREATE TABLE addresses (ROWID INTEGER PRIMARY KEY, address TEXT);
+            CREATE TABLE mailboxes (ROWID INTEGER PRIMARY KEY, url TEXT);
+            CREATE TABLE messages (
+                ROWID INTEGER PRIMARY KEY,
+                subject INTEGER REFERENCES subjects,
+                sender INTEGER REFERENCES addresses,
+                mailbox INTEGER REFERENCES mailboxes,
+                date_sent INTEGER,
+                date_received INTEGER,
+                message_id TEXT,
+                global_message_id INTEGER
+            );
+            CREATE TABLE message_global_data (
+                ROWID INTEGER PRIMARY KEY,
+                message_id INTEGER,
+                message_id_header TEXT
+            );
+
+            INSERT INTO subjects VALUES (1, 'Q3 Review'), (2, 'Q3 Review');
+            INSERT INTO mailboxes VALUES
+                (1, 'imap://account-a/INBOX'),
+                (2, 'ews://account-b/Inbox');
+            INSERT INTO message_global_data VALUES (10, 111, '<a@mail>'), (20, 222, '<b@mail>');
+            INSERT INTO messages VALUES (1, 1, NULL, 1, 0, 0, '<a@mail>', 10);
+            INSERT INTO messages VALUES (2, 2, NULL, 2, 0, 0, '<b@mail>', 20);
+            "#,
+        )
+        .expect("seed two accounts");
+
+        let subject = SubjectCriterion::Literal("Q3 Review".to_string());
+
+        fn filters<'a>(account: Option<&'a str>, mailbox: Option<&'a str>) -> SearchFilters<'a> {
+            SearchFilters {
+                date_from: None,
+                date_to: None,
+                sender: None,
+                participant: None,
+                account,
+                allowed_accounts: None,
+                mailbox,
+                limit: 20,
+                offset: 0,
+            }
+        }
+
+        let ids = |rows: &[MessageRow]| {
+            let mut ids = rows.iter().map(|row| row.rowid).collect::<Vec<_>>();
+            ids.sort_unstable();
+            ids
+        };
+
+        // The literal subject on its own matches both accounts.
+        let all =
+            search_messages_by_criterion(&conn, Some(&subject), &filters(None, None)).unwrap();
+        assert_eq!(ids(&all), vec![1, 2]);
+
+        // The account Filter narrows the literal match to one account.
+        let in_a = search_messages_by_criterion(
+            &conn,
+            Some(&subject),
+            &filters(Some("imap://account-a"), None),
+        )
+        .unwrap();
+        assert_eq!(
+            ids(&in_a),
+            vec![1],
+            "the account Filter must AND with the literal subject"
+        );
+
+        let in_b = search_messages_by_criterion(
+            &conn,
+            Some(&subject),
+            &filters(Some("ews://account-b"), None),
+        )
+        .unwrap();
+        assert_eq!(ids(&in_b), vec![2]);
+
+        // No row satisfies an account and a mailbox Filter from different
+        // accounts, so the literal subject cannot widen the result.
+        let contradictory = search_messages_by_criterion(
+            &conn,
+            Some(&subject),
+            &filters(Some("imap://account-a"), Some("ews")),
+        )
+        .unwrap();
+        assert!(
+            contradictory.is_empty(),
+            "account and mailbox Filters must both hold: {contradictory:?}"
+        );
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! CLI command implementations.
 
 use crate::config::MailConfig;
-use crate::db::SqliteMailRepository;
+use crate::db::{SqliteMailRepository, SubjectMatch};
 use crate::error::MailMcpError;
 use crate::mail::{CacheRegistry, EmlxLocator, FilesystemAttachmentStore};
 use crate::server::tools::{
@@ -10,7 +10,7 @@ use crate::server::tools::{
 };
 use crate::server::tools::{
     get_attachment_content as server_get_attachment, get_message as server_get_message,
-    list_accounts as server_list_accounts, search_messages as server_search_messages,
+    list_accounts as server_list_accounts, search_messages_with_mode as server_search_messages,
 };
 
 fn open_repo_store(
@@ -35,9 +35,15 @@ pub fn list_accounts(
 }
 
 /// Execute search_messages command.
+///
+/// # Errors
+///
+/// Returns [`MailMcpError::Validation`] when `subject_match` is `literal`
+/// without a non-blank `--subject-query`.
 pub fn search_messages(
     config: &MailConfig,
     args: super::SearchArgs,
+    subject_match: SubjectMatch,
 ) -> Result<SearchMessagesResponse, MailMcpError> {
     let has_any_filter = args.subject_query.is_some()
         || args.date_from.is_some()
@@ -74,7 +80,7 @@ pub fn search_messages(
         offset: args.offset,
         include_body_preview: args.include_body_preview,
     };
-    server_search_messages(config, params)
+    server_search_messages(config, params, subject_match)
 }
 
 /// Execute get_message command.
@@ -152,7 +158,7 @@ mod cli_validation_tests {
             offset: 0,
             include_body_preview: false,
         };
-        let err = search_messages(&config, args).unwrap_err();
+        let err = search_messages(&config, args, SubjectMatch::Tokens).unwrap_err();
         assert!(err.to_string().contains("At least one filter"));
     }
 
@@ -171,7 +177,7 @@ mod cli_validation_tests {
             offset: 0,
             include_body_preview: false,
         };
-        let err = search_messages(&config, args).unwrap_err();
+        let err = search_messages(&config, args, SubjectMatch::Tokens).unwrap_err();
         assert!(err.to_string().contains("limit must be between 1 and 100"));
     }
 }

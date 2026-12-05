@@ -49,6 +49,11 @@ Done when: Scope and Filter stay distinct, and every account or mailbox selector
 the narrowest filter that can answer the question. Broaden it only after the result is `not_found` or
 the evidence is too thin.
 
+By default `--subject-query` is split into tokens and punctuation and spacing are ignored. Pass
+`--subject-match literal` to match the query as one exact substring, keeping brackets, `%`, `_` and
+`\` as plain text. Literal mode needs a non-blank query, never falls back to tokens, and is not a
+filter on its own.
+
 For exhaustive work, continue with `--offset <next_offset>` while `has_more` is true, and stop when
 `has_more` is false. `next_offset` is present only while `has_more` is true. Rows that share a receive
 time page in descending row ID order, so an unchanged index travels the same way on every run.

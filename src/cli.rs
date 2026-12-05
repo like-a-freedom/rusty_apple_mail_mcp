@@ -5,7 +5,9 @@ pub mod execution;
 
 pub mod skills;
 
-use clap::Parser;
+use clap::{CommandFactory, FromArgMatches, Parser};
+
+use crate::db::SubjectMatch;
 
 /// CLI arguments for the Apple Mail tool.
 #[derive(Debug, Parser)]
@@ -140,3 +142,84 @@ pub struct GetAttachmentArgs {
 }
 
 pub use commands::{get_attachment, get_message, list_accounts, search_messages};
+
+/// Binary-only options for the `search` subcommand.
+///
+/// These are not fields on [`Cli`] or [`SearchArgs`]: the exported structs keep
+/// their shape, and only the parser the process runs knows these flags.
+#[derive(Debug, Clone, Default)]
+pub struct SearchBinaryOptions {
+    /// How `--subject-query` is matched (`tokens` by default).
+    pub subject_match: SubjectMatch,
+}
+
+/// A parsed command line: the derived [`Cli`] plus the binary-only options.
+#[derive(Debug)]
+pub struct ParsedCli {
+    /// The derived CLI shape, unchanged.
+    pub cli: Cli,
+    /// Options only the running binary understands.
+    pub search: SearchBinaryOptions,
+}
+
+/// Parse a `--subject-match` value into a [`SubjectMatch`].
+fn parse_subject_match(raw: &str) -> Result<SubjectMatch, String> {
+    match raw {
+        "tokens" => Ok(SubjectMatch::Tokens),
+        "literal" => Ok(SubjectMatch::Literal),
+        other => Err(format!(
+            "invalid subject match mode {other:?}: expected \"tokens\" or \"literal\""
+        )),
+    }
+}
+
+/// The command the process actually parses: the derived [`Cli`] extended with
+/// the options that are not part of the exported structs.
+#[must_use]
+pub fn runtime_command() -> clap::Command {
+    let mut command = Cli::command();
+    if let Some(search) = command.find_subcommand_mut("search") {
+        // `Command::arg` consumes the command, so rebuild the subcommand in place.
+        *search = search.clone().arg(
+            clap::Arg::new("subject-match")
+                .long("subject-match")
+                .value_name("MODE")
+                .value_parser(parse_subject_match)
+                .help("Subject match mode: tokens (default) or literal substring"),
+        );
+    }
+    command
+}
+
+/// Parse arguments with the runtime-extended command.
+///
+/// # Errors
+///
+/// Returns the clap error for unknown flags, invalid mode values, or missing
+/// required arguments.
+pub fn try_parse<I, T>(args: I) -> Result<ParsedCli, clap::Error>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
+    let matches = runtime_command().try_get_matches_from(args)?;
+    let cli = Cli::from_arg_matches(&matches)?;
+    let search = SearchBinaryOptions {
+        subject_match: matches
+            .subcommand_matches("search")
+            .and_then(|search| search.get_one::<SubjectMatch>("subject-match").copied())
+            .unwrap_or_default(),
+    };
+    Ok(ParsedCli { cli, search })
+}
+
+/// Parse the process arguments with the runtime-extended command.
+///
+/// Exits the process on a parse error, like [`Parser::parse`].
+#[must_use]
+pub fn parse() -> ParsedCli {
+    match try_parse(std::env::args_os()) {
+        Ok(parsed) => parsed,
+        Err(err) => err.exit(),
+    }
+}

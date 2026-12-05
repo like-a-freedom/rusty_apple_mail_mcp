@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::db::{MailRepository, MessageRow, SearchParams, tokenize};
+use crate::db::{MailRepository, MessageRow, SearchParams, SubjectCriterion, SubjectMatch};
 use crate::error::MailMcpError;
 use crate::mail::EmlxLocator;
 use crate::mail::parse_emlx_without_attachment_content;
@@ -58,6 +58,62 @@ impl From<SearchMessagesParams> for SearchParams {
             mailbox: p.mailbox,
             limit: p.limit,
             offset: p.offset,
+        }
+    }
+}
+
+// The filters mirror `SearchMessagesParams`, which keeps its field list for
+// source compatibility, so this type repeats them and adds the match mode the
+// request carries. The two field lists must stay in step.
+//
+// The doc comment is published as the schema description, so it stays short.
+/// Input for the `search_messages` tool.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SearchMessagesInput {
+    /// Text to search in subject (partial match, case-insensitive; the exact
+    /// text when `subject_match` is `literal`)
+    pub subject_query: Option<String>,
+    /// Start of date range (YYYY-MM-DD, inclusive)
+    pub date_from: Option<String>,
+    /// End of date range (YYYY-MM-DD, inclusive)
+    pub date_to: Option<String>,
+    /// Sender email address (exact match)
+    pub sender: Option<String>,
+    /// Recipient participant email address (To/CC exact match)
+    pub participant: Option<String>,
+    /// Account identifier returned by `list_accounts` (for example, `ews://account-id`)
+    pub account: Option<String>,
+    /// Mailbox name or fragment
+    pub mailbox: Option<String>,
+    /// Maximum number of results (default 20, min 1, max 100)
+    #[serde(default = "default_limit")]
+    pub limit: u32,
+    /// Offset for pagination (use `next_offset` from previous response)
+    #[serde(default)]
+    pub offset: u32,
+    /// Include ~200 character body preview
+    #[serde(default)]
+    pub include_body_preview: bool,
+    /// How `subject_query` is matched: `tokens` (default) or `literal`
+    #[serde(default)]
+    pub subject_match: SubjectMatch,
+}
+
+impl From<SearchMessagesParams> for SearchMessagesInput {
+    fn from(p: SearchMessagesParams) -> Self {
+        Self {
+            subject_query: p.subject_query,
+            date_from: p.date_from,
+            date_to: p.date_to,
+            sender: p.sender,
+            participant: p.participant,
+            account: p.account,
+            mailbox: p.mailbox,
+            limit: p.limit,
+            offset: p.offset,
+            include_body_preview: p.include_body_preview,
+            subject_match: SubjectMatch::Tokens,
         }
     }
 }
@@ -143,11 +199,12 @@ fn preview_text(body: &str) -> String {
     body.trim().chars().take(200).collect()
 }
 
-fn describe_search_filters(params: &SearchMessagesParams) -> String {
+fn describe_search_filters(params: &SearchMessagesInput) -> String {
     let mut parts = Vec::new();
 
     if let Some(subject_query) = params.subject_query.as_deref() {
         parts.push(format!("subject_query={subject_query:?}"));
+        parts.push(format!("subject_match={:?}", params.subject_match));
     }
     if let Some(date_from) = params.date_from.as_deref() {
         parts.push(format!("date_from={date_from}"));
@@ -183,7 +240,7 @@ struct SearchMetadata {
     attachment_count: u32,
 }
 
-fn validate_params(params: &SearchMessagesParams) -> Result<(), String> {
+fn validate_params(params: &SearchMessagesInput) -> Result<(), String> {
     let has_any_filter = params.subject_query.is_some()
         || params.date_from.is_some()
         || params.date_to.is_some()
@@ -208,7 +265,7 @@ fn validate_params(params: &SearchMessagesParams) -> Result<(), String> {
     Ok(())
 }
 
-fn parse_date_range(params: &SearchMessagesParams) -> Result<(Option<i64>, Option<i64>), String> {
+fn parse_date_range(params: &SearchMessagesInput) -> Result<(Option<i64>, Option<i64>), String> {
     let date_from_ts = match params.date_from.as_deref() {
         Some(date) => Some(
             parse_date(date)
@@ -384,7 +441,7 @@ fn resolve_account_filter(
 /// The guidance never probes the index for an address: an address that is only
 /// reachable outside the Scope would otherwise change the advice for two
 /// requests whose scoped outcome is identical.
-fn build_not_found_guidance(params: &SearchMessagesParams) -> String {
+fn build_not_found_guidance(params: &SearchMessagesInput) -> String {
     if params.offset > 0 {
         return format!(
             "No rows at offset {} with these Filters, so this Page closes the traversal. \
@@ -414,14 +471,16 @@ fn build_not_found_guidance(params: &SearchMessagesParams) -> String {
 
 fn search_rows_with_subject_fallback(
     repo: &dyn MailRepository,
-    params: &SearchMessagesParams,
+    params: &SearchMessagesInput,
     date_from_ts: Option<i64>,
     date_to_ts: Option<i64>,
     allowed_accounts: Option<&[String]>,
 ) -> Result<Vec<MessageRow>, MailMcpError> {
-    let fetch_limit = params.limit.saturating_add(1);
-    let mut search_params = SearchParams {
-        subject_query: params.subject_query.clone(),
+    // The subject travels as a validated criterion, never as raw text: a
+    // literal request must not be able to fall back onto the token path.
+    let subject = SubjectCriterion::try_new(params.subject_match, params.subject_query.as_deref())?;
+    let search_params = SearchParams {
+        subject_query: None,
         date_from: date_from_ts,
         date_to: date_to_ts,
         sender: params.sender.clone(),
@@ -429,35 +488,21 @@ fn search_rows_with_subject_fallback(
         account: params.account.clone(),
         allowed_accounts: allowed_accounts.map(|v| v.to_vec()),
         mailbox: params.mailbox.clone(),
-        limit: fetch_limit,
+        limit: params.limit.saturating_add(1),
         offset: params.offset,
     };
 
-    let mut rows = repo.search_messages(search_params.clone())?;
-
-    if rows.is_empty()
-        && let Some(subject_query) = params.subject_query.as_deref()
-    {
-        let tokens = tokenize(subject_query);
-        if !tokens.is_empty() {
-            tracing::debug!("Token search returned no results, trying fallback full-string search");
-
-            search_params.subject_query = Some(subject_query.to_string());
-            rows = repo.search_messages(search_params)?;
-        }
-    }
-
-    Ok(rows)
+    repo.search_messages_matching(search_params, subject.as_ref())
 }
 
 /// Internal implementation that uses the repository trait.
 /// This is the new architecture-aware implementation.
-pub async fn search_messages_with_repo(
+pub async fn search_messages_with_input(
     config: &MailConfig,
     repo: Arc<dyn MailRepository>,
     _attachment_store: Arc<dyn crate::mail::AttachmentStore>,
     locator: &EmlxLocator<'_>,
-    params: SearchMessagesParams,
+    params: SearchMessagesInput,
 ) -> Result<SearchMessagesResponse, MailMcpError> {
     let total_started = Instant::now();
     let filters_description = describe_search_filters(&params);
@@ -557,6 +602,20 @@ pub async fn search_messages_with_repo(
     ))
 }
 
+/// Run the tool from the public [`SearchMessagesParams`] shape.
+///
+/// Kept for callers that do not carry a match mode; the mode defaults to
+/// `tokens`.
+pub async fn search_messages_with_repo(
+    config: &MailConfig,
+    repo: Arc<dyn MailRepository>,
+    store: Arc<dyn crate::mail::AttachmentStore>,
+    locator: &EmlxLocator<'_>,
+    params: SearchMessagesParams,
+) -> Result<SearchMessagesResponse, MailMcpError> {
+    search_messages_with_input(config, repo, store, locator, params.into()).await
+}
+
 /// Public async tool function for the MCP handler.
 /// Uses the provided repository and attachment store from the server context.
 pub async fn search_messages_async(
@@ -575,6 +634,29 @@ pub fn search_messages(
     config: &MailConfig,
     params: SearchMessagesParams,
 ) -> Result<SearchMessagesResponse, MailMcpError> {
+    run_search_sync(config, params.into())
+}
+
+/// Public sync tool function for CLI usage with an explicit subject match mode.
+///
+/// # Errors
+///
+/// Returns [`MailMcpError::Validation`] when `literal` is requested without a
+/// non-blank `subject_query`.
+pub fn search_messages_with_mode(
+    config: &MailConfig,
+    params: SearchMessagesParams,
+    subject_match: SubjectMatch,
+) -> Result<SearchMessagesResponse, MailMcpError> {
+    let mut input = SearchMessagesInput::from(params);
+    input.subject_match = subject_match;
+    run_search_sync(config, input)
+}
+
+fn run_search_sync(
+    config: &MailConfig,
+    params: SearchMessagesInput,
+) -> Result<SearchMessagesResponse, MailMcpError> {
     let db_path = config.envelope_db_path();
     let repo = Arc::new(crate::db::SqliteMailRepository::new(&db_path)?);
     let store = Arc::new(crate::mail::FilesystemAttachmentStore::new(
@@ -582,7 +664,7 @@ pub fn search_messages(
     ));
     let registry = crate::mail::CacheRegistry::new();
     let locator = EmlxLocator::new(&registry);
-    let future = search_messages_with_repo(config, repo, store, &locator, params);
+    let future = search_messages_with_input(config, repo, store, &locator, params);
     match tokio::runtime::Handle::try_current() {
         Ok(handle) => tokio::task::block_in_place(|| handle.block_on(future)),
         Err(_) => tokio::runtime::Runtime::new().unwrap().block_on(future),

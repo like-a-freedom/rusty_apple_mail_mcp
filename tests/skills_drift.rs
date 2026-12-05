@@ -1,11 +1,12 @@
 //! Guards that keep the served skill content aligned with the repository.
 
+mod shell;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use clap::Parser;
 use clap::error::ErrorKind;
-use rusty_apple_mail_mcp::cli::Cli;
+use rusty_apple_mail_mcp::cli::try_parse;
 
 /// Name of the binary the skill documents show.
 const BINARY: &str = "rusty_apple_mail_mcp";
@@ -50,7 +51,7 @@ fn every_documented_command_parses_through_clap() {
 /// A `--help` command is accepted too: clap reports it by printing the help
 /// text, which is a successful outcome rather than a parse failure.
 fn assert_parses(command: &[String], file: &Path) {
-    match Cli::try_parse_from(command) {
+    match try_parse(command.to_vec()) {
         Ok(_) => {}
         Err(err) => assert!(
             matches!(
@@ -96,8 +97,11 @@ fn documented_commands(text: &str) -> Vec<Vec<String>> {
 }
 
 /// Turn a shell line into the arguments of a CLI invocation.
+///
+/// Double quotes keep a value together, so a documented recipe like
+/// `--subject-query "[OVERTIME] update"` reaches the parser as one argument.
 fn command_arguments(line: &str) -> Option<Vec<String>> {
-    let mut tokens: Vec<String> = line.split_whitespace().map(str::to_string).collect();
+    let mut tokens = shell::shell_arguments(line);
     while tokens
         .first()
         .is_some_and(|token| is_environment_assignment(token))

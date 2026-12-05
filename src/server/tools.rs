@@ -32,5 +32,6 @@ pub use list_accounts::{
     ListAccountsParams, ListAccountsResponse, list_accounts, list_accounts_with_conn,
 };
 pub use search_messages::{
-    SearchMessagesParams, SearchMessagesResponse, search_messages, search_messages_async,
+    SearchMessagesInput, SearchMessagesParams, SearchMessagesResponse, search_messages,
+    search_messages_async, search_messages_with_input, search_messages_with_mode,
 };

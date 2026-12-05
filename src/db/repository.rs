@@ -1,7 +1,7 @@
 //! Repository trait and parameter types for data access.
 
 use crate::db::accounts::AccountRow;
-use crate::db::messages::MessageRow;
+use crate::db::messages::{MessageRow, SubjectCriterion};
 use crate::error::MailMcpError;
 use std::any::Any;
 use std::collections::HashMap;
@@ -35,6 +35,29 @@ pub struct MessageMetadata {
 pub trait MailRepository: Send + Sync {
     /// Search messages with optional filters.
     fn search_messages(&self, params: SearchParams) -> Result<Vec<MessageRow>, MailMcpError>;
+
+    /// Search messages with an explicit subject criterion.
+    ///
+    /// The default implementation keeps the token path intact and refuses a
+    /// literal criterion instead of silently re-running it as tokens; storage
+    /// backends that can match literally override this method.
+    fn search_messages_matching(
+        &self,
+        params: SearchParams,
+        subject: Option<&SubjectCriterion>,
+    ) -> Result<Vec<MessageRow>, MailMcpError> {
+        match subject {
+            None => self.search_messages(params),
+            Some(SubjectCriterion::Tokens(text)) => {
+                let mut params = params;
+                params.subject_query = Some(text.clone());
+                self.search_messages(params)
+            }
+            Some(SubjectCriterion::Literal(_)) => Err(MailMcpError::Validation(
+                "This repository cannot run a literal subject match.".to_string(),
+            )),
+        }
+    }
 
     /// Get a single message by row ID.
     fn get_message(&self, id: i64) -> Result<Option<MessageRow>, MailMcpError>;

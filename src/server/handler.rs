@@ -6,9 +6,9 @@ use crate::error::MailMcpError;
 use crate::mail::{AttachmentStore, CacheRegistry, EmlxLocator, FilesystemAttachmentStore};
 use crate::server::tools::{
     GetAttachmentParams, GetAttachmentResponse, GetMessageParams, GetMessageResponse,
-    ListAccountsParams, ListAccountsResponse, SearchMessagesParams, SearchMessagesResponse,
+    ListAccountsParams, ListAccountsResponse, SearchMessagesInput, SearchMessagesResponse,
     get_attachment_content as tool_get_attachment, get_message as tool_get_message,
-    list_accounts as tool_list_accounts, search_messages_async as tool_search_messages,
+    list_accounts as tool_list_accounts, search_messages_with_input as tool_search_messages_input,
 };
 use rmcp::{
     ErrorData as McpError, ServerHandler,
@@ -153,11 +153,12 @@ impl MailMcpServer {
     #[must_use]
     pub fn tool_definitions() -> Vec<Tool> {
         vec![
-            Self::read_only_tool::<SearchMessagesParams, SearchMessagesResponse>(
+            Self::read_only_tool::<SearchMessagesInput, SearchMessagesResponse>(
                 "search_messages",
                 "Search Apple Mail by subject, date, sender, participant, account, or mailbox. \
-                 Returns id/subject/from/date/mailbox per result. At least one filter required. \
-                 limit must be 1-100 (default 20).",
+                 Returns id/subject/from/date/mailbox per result. At least one filter required \
+                 (subject_match alone is not one). limit must be 1-100 (default 20). \
+                 subject_match: tokens (default) or literal.",
             ),
             Self::read_only_tool::<ListAccountsParams, ListAccountsResponse>(
                 "list_accounts",
@@ -185,12 +186,12 @@ impl MailMcpServer {
     ) -> Result<CallToolResult, McpError> {
         match name {
             "search_messages" => {
-                let params: SearchMessagesParams = serde_json::from_value(Value::Object(arguments))
+                let params: SearchMessagesInput = serde_json::from_value(Value::Object(arguments))
                     .map_err(|e| McpError::invalid_params(e.to_string(), None))?;
-                let response = tool_search_messages(
+                let response = tool_search_messages_input(
+                    self.config.as_ref(),
                     self.repo.clone(),
                     self.attachment_store.clone(),
-                    self.config.as_ref(),
                     &EmlxLocator::new(&self.registry),
                     params,
                 )
@@ -229,7 +230,8 @@ impl ServerHandler for MailMcpServer {
                  Scope = startup account allowlist (--scope-account). \
                  Filter = per-call search constraint (search --account). \
                  Partial/not_found responses include guidance; search limit is 1-100 \
-                 (default 20). A not_found at a nonzero offset closes the traversal: \
+                 (default 20); subject_query matches as tokens by default, \
+                 subject_match=literal keeps the query verbatim. A not_found at a nonzero offset closes the traversal: \
                  restart at offset 0 with the same Filters instead of broadening. \
                  Restart at offset 0 on revision mismatch.",
             )
@@ -513,6 +515,86 @@ mod tests {
         assert!(
             err.message.contains("limit must be between 1 and 100"),
             "guidance must restate the accepted range: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn call_tool_by_name_search_messages_rejects_unknown_fields() {
+        let (_temp_dir, config) = create_temp_config();
+        let server = MailMcpServer::new(config).expect("server creation");
+
+        let mut args = Map::new();
+        args.insert("subject_query".to_string(), json!("Q3"));
+        args.insert("subject_mtcch".to_string(), json!("literal"));
+
+        let err = server
+            .call_tool_by_name("search_messages", args)
+            .await
+            .expect_err("an unknown field must be rejected, not silently ignored");
+
+        assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+    }
+
+    #[tokio::test]
+    async fn call_tool_by_name_search_messages_rejects_unknown_subject_match() {
+        let (_temp_dir, config) = create_temp_config();
+        let server = MailMcpServer::new(config).expect("server creation");
+
+        let mut args = Map::new();
+        args.insert("subject_query".to_string(), json!("Q3"));
+        args.insert("subject_match".to_string(), json!("fuzzy"));
+
+        let err = server
+            .call_tool_by_name("search_messages", args)
+            .await
+            .expect_err("an unknown match mode must never reach the query layer");
+
+        assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+    }
+
+    #[tokio::test]
+    async fn call_tool_by_name_search_messages_rejects_literal_without_a_subject() {
+        let (_temp_dir, config) = create_temp_config();
+        let server = MailMcpServer::new(config).expect("server creation");
+
+        let mut args = Map::new();
+        args.insert("sender".to_string(), json!("alice@example.com"));
+        args.insert("subject_match".to_string(), json!("literal"));
+
+        let err = server
+            .call_tool_by_name("search_messages", args)
+            .await
+            .expect_err("a literal match without text cannot be honoured");
+
+        assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+        assert!(
+            err.message.contains("literal"),
+            "the rejection must name the literal mode: {err}"
+        );
+    }
+
+    #[test]
+    fn search_schema_advertises_the_subject_match_modes() {
+        let tools = MailMcpServer::tool_definitions();
+        let search_messages = tools
+            .iter()
+            .find(|tool| tool.name == "search_messages")
+            .expect("search_messages tool");
+        let schema = serde_json::to_value(search_messages).expect("serialize tool");
+
+        assert_eq!(schema["inputSchema"]["additionalProperties"], json!(false));
+
+        let modes = schema["inputSchema"]["$defs"]["SubjectMatch"]["oneOf"]
+            .as_array()
+            .expect("SubjectMatch is published as a oneOf of constants");
+        let published = modes
+            .iter()
+            .filter_map(|variant| variant["const"].as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            published,
+            ["tokens", "literal"],
+            "the schema must publish both match modes: {schema}"
         );
     }
 
