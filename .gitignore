@@ -32,3 +32,4 @@ cobertura.xml
 CONTEXT.md
 .agents/prompts/
 /.worktrees/
+/.noindex
