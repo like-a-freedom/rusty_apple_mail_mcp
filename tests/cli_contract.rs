@@ -867,3 +867,30 @@ fn search_include_total_alone_is_not_a_filter() {
     let rejected = run_search_failure(&mail_directory, &mail_version, &["--include-total"]);
     assert_eq!(rejected["error_kind"], "missing_filter", "{rejected}");
 }
+
+#[test]
+fn search_when_literal_and_total_then_the_count_uses_the_literal_predicate() {
+    let (_temp_dir, mail_directory, mail_version) = seed_literal_markers();
+
+    let page = run_search(
+        &mail_directory,
+        &mail_version,
+        &[
+            "--subject-match",
+            "literal",
+            "--subject-query",
+            "[OVERTIME] update",
+            "--include-total",
+        ],
+    );
+    assert_eq!(
+        message_ids(&page),
+        ["201"],
+        "literal mode must keep the brackets: {page}"
+    );
+    assert_eq!(
+        page["total_matches"].as_u64(),
+        Some(1),
+        "the count must use the same literal predicate as the Page: {page}"
+    );
+}

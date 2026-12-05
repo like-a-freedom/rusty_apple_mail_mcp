@@ -33,6 +33,6 @@ pub use list_accounts::{
 };
 pub use search_messages::{
     SearchMessagesInput, SearchMessagesOutput, SearchMessagesParams, SearchMessagesResponse,
-    search_messages, search_messages_async, search_messages_with_input, search_messages_with_mode,
-    search_messages_with_options, search_messages_with_options_sync,
+    search_messages, search_messages_async, search_messages_with_options,
+    search_messages_with_options_sync, search_messages_with_repo,
 };

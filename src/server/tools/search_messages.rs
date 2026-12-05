@@ -143,6 +143,10 @@ const fn is_zero(n: &u32) -> bool {
 }
 
 /// Response for `search_messages` tool.
+///
+/// The legacy public shape without the optional count. The running tool
+/// produces [`SearchMessagesOutput`] and converts to this type for callers that
+/// do not request a count.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct SearchMessagesResponse {
     pub outcome: ResponseOutcome,
@@ -296,7 +300,9 @@ fn describe_search_filters(params: &SearchMessagesInput) -> String {
         "include_body_preview={}",
         params.include_body_preview
     ));
+    parts.push(format!("include_total={}", params.include_total));
     parts.push(format!("limit={}", params.limit));
+    parts.push(format!("offset={}", params.offset));
 
     parts.join(", ")
 }
@@ -565,7 +571,7 @@ fn search_page_with_criterion(
 /// Internal search implementation shared by the MCP and CLI entry points.
 ///
 /// Returns [`SearchMessagesOutput`] so a requested exact count reaches the
-/// wire; [`search_messages_with_input`] adapts it to the public response type.
+/// wire; the legacy [`SearchMessagesResponse`] adapters drop it.
 pub async fn search_messages_with_options(
     config: &MailConfig,
     repo: Arc<dyn MailRepository>,
@@ -675,20 +681,8 @@ pub async fn search_messages_with_options(
     ))
 }
 
-/// Adapt the internal output to the public [`SearchMessagesResponse`].
-pub async fn search_messages_with_input(
-    config: &MailConfig,
-    repo: Arc<dyn MailRepository>,
-    store: Arc<dyn crate::mail::AttachmentStore>,
-    locator: &EmlxLocator<'_>,
-    params: SearchMessagesInput,
-) -> Result<SearchMessagesResponse, MailMcpError> {
-    search_messages_with_options(config, repo, store, locator, params)
-        .await
-        .map(Into::into)
-}
-
-/// Run the tool from the public [`SearchMessagesParams`] shape.
+/// Run the tool from the public [`SearchMessagesParams`] shape, dropping any
+/// requested count.
 ///
 /// Kept for callers that do not carry a match mode; the mode defaults to
 /// `tokens`.
@@ -725,20 +719,6 @@ pub fn search_messages(
     search_messages_with_options_sync(config, params, SubjectMatch::Tokens, false).map(Into::into)
 }
 
-/// Public sync tool function for CLI usage with an explicit subject match mode.
-///
-/// # Errors
-///
-/// Returns [`MailMcpError::Validation`] when `literal` is requested without a
-/// non-blank `subject_query`.
-pub fn search_messages_with_mode(
-    config: &MailConfig,
-    params: SearchMessagesParams,
-    subject_match: SubjectMatch,
-) -> Result<SearchMessagesResponse, MailMcpError> {
-    search_messages_with_options_sync(config, params, subject_match, false).map(Into::into)
-}
-
 /// Public sync tool function for CLI usage with every search option.
 ///
 /// # Errors
@@ -771,7 +751,7 @@ fn run_search_sync(
     let future = search_messages_with_options(config, repo, store, &locator, params);
     match tokio::runtime::Handle::try_current() {
         Ok(handle) => tokio::task::block_in_place(|| handle.block_on(future)),
-        Err(_) => tokio::runtime::Runtime::new().unwrap().block_on(future),
+        Err(_) => tokio::runtime::Runtime::new()?.block_on(future),
     }
 }
 
@@ -1419,6 +1399,44 @@ mod tests {
         assert!(
             msg.contains("cannot be resolved without account metadata"),
             "should explain the problem: {msg}"
+        );
+    }
+
+    #[test]
+    fn search_input_mirrors_params_plus_the_new_options() {
+        let params = serde_json::to_value(schemars::schema_for!(SearchMessagesParams))
+            .expect("params schema");
+        let input =
+            serde_json::to_value(schemars::schema_for!(SearchMessagesInput)).expect("input schema");
+
+        let params_properties = params["properties"].as_object().expect("params properties");
+        let input_properties = input["properties"].as_object().expect("input properties");
+
+        for (name, schema) in params_properties {
+            for key in ["type", "default"] {
+                assert_eq!(
+                    input_properties.get(name).and_then(|field| field.get(key)),
+                    schema.get(key),
+                    "input field {name} must keep the params `{key}`"
+                );
+            }
+        }
+
+        let extra = input_properties
+            .keys()
+            .filter(|name| !params_properties.contains_key(*name))
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            extra,
+            ["include_total", "subject_match"],
+            "the input may only add the match mode and the count request"
+        );
+
+        assert_eq!(
+            input.get("required"),
+            params.get("required"),
+            "the two shapes must require the same fields"
         );
     }
 }
