@@ -84,6 +84,6 @@ mod tests {
     fn fake_store_returns_not_found() {
         let store = FakeAttachmentStore::default();
         let err = store.get_attachment(1, 0).unwrap_err();
-        assert!(matches!(err, MailMcpError::AttachmentNotFound { .. }));
+        std::assert_matches!(err, MailMcpError::AttachmentNotFound { .. });
     }
 }

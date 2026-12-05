@@ -68,13 +68,11 @@ mod tests {
         let pdf = b"%PDF-1.4\n%EOFA";
         let result = pdf_to_text(pdf.to_vec().as_slice());
         // Should handle gracefully - either parse or return appropriate error
-        assert!(
-            matches!(
-                result,
-                Err(ExtractionError::Other(_))
-                    | Err(ExtractionError::EmptyDocument)
-                    | Err(ExtractionError::NoTextLayer)
-            ),
+        std::assert_matches!(
+            result,
+            Err(ExtractionError::Other(_))
+                | Err(ExtractionError::EmptyDocument)
+                | Err(ExtractionError::NoTextLayer),
             "expected PDF parse/empty/no-text error, got: {:?}",
             result
         );
@@ -83,13 +81,13 @@ mod tests {
     #[test]
     fn test_pdf_empty_returns_error() {
         let result = pdf_to_text(b"");
-        assert!(matches!(result, Err(ExtractionError::Other(_))));
+        std::assert_matches!(result, Err(ExtractionError::Other(_)));
     }
 
     #[test]
     fn test_pdf_invalid_returns_error() {
         let result = pdf_to_text(b"not a pdf");
-        assert!(matches!(result, Err(ExtractionError::Other(_))));
+        std::assert_matches!(result, Err(ExtractionError::Other(_)));
     }
 
     #[test]
@@ -167,14 +165,12 @@ startxref
 
         let result = pdf_to_text(pdf.to_vec().as_slice());
         // Minimal PDF may not have extractable text — accept any graceful outcome
-        assert!(
-            matches!(
-                result,
-                Ok(_)
-                    | Err(ExtractionError::NoTextLayer)
-                    | Err(ExtractionError::Other(_))
-                    | Err(ExtractionError::EmptyDocument)
-            ),
+        std::assert_matches!(
+            result,
+            Ok(_)
+                | Err(ExtractionError::NoTextLayer)
+                | Err(ExtractionError::Other(_))
+                | Err(ExtractionError::EmptyDocument),
             "expected Ok or PDF error, got: {:?}",
             result
         );
@@ -185,7 +181,7 @@ startxref
         // PDF header truncated - should fail to parse
         let pdf = b"%PDF-1";
         let result = pdf_to_text(pdf);
-        assert!(matches!(result, Err(ExtractionError::Other(_))));
+        std::assert_matches!(result, Err(ExtractionError::Other(_)));
     }
 
     #[test]

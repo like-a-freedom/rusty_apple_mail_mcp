@@ -22,7 +22,11 @@ use crate::server::tools::message_lookup::{
 
 /// LRU cache for parsed .emlx bodies keyed by resolved path.
 static BODY_CACHE: LazyLock<Mutex<LruCache<std::path::PathBuf, CachedMessage>>> =
-    LazyLock::new(|| Mutex::new(LruCache::new(NonZeroUsize::new(256).expect("cache size"))));
+    LazyLock::new(|| {
+        Mutex::new(LruCache::new(
+            const { NonZeroUsize::new(256).expect("cache size") },
+        ))
+    });
 
 #[derive(Clone)]
 struct CachedMessage {
@@ -299,7 +303,7 @@ pub fn get_message_with_conn(
                         "plain_text",
                         None,
                     )?;
-                    let window_text = std::str::from_utf8(
+                    let window_text = str::from_utf8(
                         &body_bytes[window.offset..window.offset + window.bytes_returned],
                     )
                     .unwrap_or("");
@@ -486,7 +490,7 @@ mod tests {
 
         let err = get_message_with_conn(&config, &repo, &test_locator(), params).unwrap_err();
 
-        assert!(matches!(err, MailMcpError::Validation(_)));
+        std::assert_matches!(err, MailMcpError::Validation(_));
         assert!(err.to_string().contains("Invalid message_id format"));
     }
 
@@ -507,7 +511,7 @@ mod tests {
 
         let err = get_message_with_conn(&config, &repo, &test_locator(), params).unwrap_err();
 
-        assert!(matches!(err, MailMcpError::MessageNotFound { .. }));
+        std::assert_matches!(err, MailMcpError::MessageNotFound { .. });
         assert!(err.to_string().contains("not found"));
     }
 
@@ -528,7 +532,7 @@ mod tests {
 
         let err = get_message_with_conn(&config, &repo, &test_locator(), params).unwrap_err();
 
-        assert!(matches!(err, MailMcpError::Validation(_)));
+        std::assert_matches!(err, MailMcpError::Validation(_));
         assert!(err.to_string().contains("excluded by APPLE_MAIL_ACCOUNT"));
     }
 

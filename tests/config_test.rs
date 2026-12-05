@@ -1,12 +1,11 @@
 use std::path::Path;
 
-use once_cell::sync::Lazy;
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 use tempfile::TempDir;
 
 use rusty_apple_mail_mcp::config::{MailConfigBuilder, MailConfigOverrides};
 
-static ENV_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
+static ENV_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
 fn create_db_for_version(base: &Path, version: &str) {
     let db_dir = base.join(version).join("MailData");

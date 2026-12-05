@@ -963,8 +963,9 @@ mod tests {
             .await
             .expect_err("an unrepresentable continuation offset must be rejected");
 
-        assert!(
-            matches!(err, MailMcpError::Validation(_)),
+        std::assert_matches!(
+            err,
+            MailMcpError::Validation(_),
             "expected a validation failure, got: {err:?}"
         );
         assert!(

@@ -47,7 +47,7 @@ impl DirSnapshot {
                 .into_owned();
             let bytes = fs::read(entry.path()).expect("read file for snapshot");
             let len = bytes.len() as u64;
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            let mut hasher = std::hash::DefaultHasher::new();
             bytes.hash(&mut hasher);
             entries.insert(rel, (len, hasher.finish()));
         }
@@ -98,7 +98,7 @@ impl DirSnapshot {
 }
 
 fn fast_hash_hex(bytes: &[u8]) -> String {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut hasher = std::hash::DefaultHasher::new();
     bytes.hash(&mut hasher);
     format!("{:016x}", hasher.finish())
 }

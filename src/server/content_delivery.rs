@@ -86,7 +86,7 @@ pub fn slice_content(
     extraction_limitations: Option<&str>,
 ) -> Result<ContentWindow, DeliveryError> {
     let content_text =
-        std::str::from_utf8(content).map_err(|err| DeliveryError::InvalidUtf8Boundary {
+        str::from_utf8(content).map_err(|err| DeliveryError::InvalidUtf8Boundary {
             offset: err.valid_up_to(),
         })?;
     if source_revision != expected_revision {
@@ -125,7 +125,10 @@ pub fn slice_content(
         if search_end > search_start {
             let search_region = &content[search_start..search_end];
             // Look for last paragraph break in the search region
-            if let Some(pos) = search_region.windows(2).rposition(|w| w == b"\n\n") {
+            if let Some(pos) = search_region
+                .array_windows::<2>()
+                .rposition(|w| w == b"\n\n")
+            {
                 let candidate = search_start + pos + 2;
                 // Only use the boundary if it doesn't shrink the window too much
                 // and is still past the current offset
@@ -259,7 +262,7 @@ mod tests {
         let w = window(content, 0, 20);
         // Should not panic or produce invalid UTF-8
         let slice = &content.as_bytes()[w.offset..w.offset + w.bytes_returned];
-        assert!(std::str::from_utf8(slice).is_ok());
+        assert!(str::from_utf8(slice).is_ok());
     }
 
     #[test]
@@ -267,7 +270,7 @@ mod tests {
         let content = "Hello 🌍 World! 🎉 celebration";
         let w = window(content, 0, 10);
         let slice = &content.as_bytes()[w.offset..w.offset + w.bytes_returned];
-        assert!(std::str::from_utf8(slice).is_ok());
+        assert!(str::from_utf8(slice).is_ok());
     }
 
     #[test]
@@ -275,7 +278,7 @@ mod tests {
         let content = "Ж";
         let w = window(content, 0, 1);
         let slice = &content.as_bytes()[w.offset..w.offset + w.bytes_returned];
-        assert_eq!(std::str::from_utf8(slice).unwrap(), content);
+        assert_eq!(str::from_utf8(slice).unwrap(), content);
     }
 
     #[test]
@@ -290,10 +293,10 @@ mod tests {
             "plain_text",
             None,
         );
-        assert!(matches!(
+        std::assert_matches!(
             result,
             Err(DeliveryError::InvalidUtf8Boundary { offset: 1 })
-        ));
+        );
     }
 
     #[test]
@@ -308,10 +311,7 @@ mod tests {
             "plain_text",
             None,
         );
-        assert!(matches!(
-            result,
-            Err(DeliveryError::OffsetOutOfBounds { .. })
-        ));
+        std::assert_matches!(result, Err(DeliveryError::OffsetOutOfBounds { .. }));
     }
 
     #[test]
@@ -326,10 +326,7 @@ mod tests {
             "plain_text",
             None,
         );
-        assert!(matches!(
-            result,
-            Err(DeliveryError::RevisionMismatch { .. })
-        ));
+        std::assert_matches!(result, Err(DeliveryError::RevisionMismatch { .. }));
     }
 
     #[test]

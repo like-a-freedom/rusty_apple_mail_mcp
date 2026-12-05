@@ -115,7 +115,7 @@ mod tests {
     #[test]
     fn open_missing_db_returns_not_found_error() {
         let result = open_readonly("/tmp/no_such_db_ever_12345");
-        assert!(matches!(result, Err(MailMcpError::DatabaseNotFound { .. })));
+        std::assert_matches!(result, Err(MailMcpError::DatabaseNotFound { .. }));
     }
 
     #[test]
@@ -152,7 +152,7 @@ mod tests {
 
         let result = open_readonly(&db_path);
         // Should return DatabaseNotFound error
-        assert!(matches!(result, Err(MailMcpError::DatabaseNotFound { .. })));
+        std::assert_matches!(result, Err(MailMcpError::DatabaseNotFound { .. }));
     }
 
     #[test]
@@ -179,7 +179,7 @@ mod tests {
 
         let result = open_readonly(&dir_path);
         // Should return Sqlite error since directory is not a file
-        assert!(matches!(result, Err(MailMcpError::Sqlite(_))));
+        std::assert_matches!(result, Err(MailMcpError::Sqlite(_)));
     }
 
     #[test]

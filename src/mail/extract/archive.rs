@@ -75,8 +75,8 @@ mod tests {
         let bytes = zip_with_entry("bomb.xml", big.as_bytes());
         let mut archive = zip::read::ZipArchive::new(Cursor::new(bytes)).expect("archive");
         let err = read_zip_entry_to_string(&mut archive, "bomb.xml", 16).expect_err("too large");
-        assert!(
-            matches!(err, ExtractionError::Other(ref msg) if msg.contains("limit")),
+        std::assert_matches!(
+            err, ExtractionError::Other(ref msg) if msg.contains("limit"),
             "unexpected error: {err}"
         );
     }
@@ -86,7 +86,7 @@ mod tests {
         let bytes = zip_with_entry("a.xml", b"<xml/>");
         let mut archive = zip::read::ZipArchive::new(Cursor::new(bytes)).expect("archive");
         let err = read_zip_entry_to_string(&mut archive, "missing.xml", 16).expect_err("missing");
-        assert!(matches!(err, ExtractionError::InvalidFormat(_)));
+        std::assert_matches!(err, ExtractionError::InvalidFormat(_));
     }
 
     #[test]

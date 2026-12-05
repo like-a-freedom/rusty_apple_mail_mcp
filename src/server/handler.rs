@@ -46,10 +46,7 @@ impl MailMcpServer {
                 "mail_directory does not exist: {}",
                 config.mail_directory.display()
             );
-        } else if std::fs::read_dir(&config.mail_directory)
-            .map(|mut i| i.next().is_none())
-            .unwrap_or(false)
-        {
+        } else if std::fs::read_dir(&config.mail_directory).is_ok_and(|mut i| i.next().is_none()) {
             tracing::warn!(
                 "mail_directory is empty: {}. Apple Mail may not be configured.",
                 config.mail_directory.display()

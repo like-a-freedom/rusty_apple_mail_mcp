@@ -53,11 +53,9 @@ fn every_documented_command_parses_through_clap() {
 fn assert_parses(command: &[String], file: &Path) {
     match try_parse(command.to_vec()) {
         Ok(_) => {}
-        Err(err) => assert!(
-            matches!(
-                err.kind(),
-                ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
-            ),
+        Err(err) => std::assert_matches!(
+            err.kind(),
+            ErrorKind::DisplayHelp | ErrorKind::DisplayVersion,
             "{file:?} documents an unparsable command: {command:?} ({err})"
         ),
     }
@@ -83,7 +81,7 @@ fn documented_commands(text: &str) -> Vec<Vec<String>> {
     for line in text.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with("```") {
-            inside_block = !inside_block;
+            inside_block.toggle();
             continue;
         }
         if !inside_block || trimmed.is_empty() {

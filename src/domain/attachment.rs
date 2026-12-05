@@ -95,10 +95,7 @@ mod tests {
 
         let content = AttachmentContent::extracted(meta.clone(), "Hello, World!", "direct_read");
 
-        assert!(matches!(
-            content.content_format,
-            ContentFormat::ExtractedText
-        ));
+        std::assert_matches!(content.content_format, ContentFormat::ExtractedText);
         assert_eq!(content.content, Some("Hello, World!".to_string()));
         assert_eq!(content.extraction_method, Some("direct_read".to_string()));
     }
@@ -117,10 +114,7 @@ mod tests {
             "image content requires OCR, not in scope",
         );
 
-        assert!(matches!(
-            content.content_format,
-            ContentFormat::NotAvailable
-        ));
+        std::assert_matches!(content.content_format, ContentFormat::NotAvailable);
         assert!(content.content.is_none());
     }
 }

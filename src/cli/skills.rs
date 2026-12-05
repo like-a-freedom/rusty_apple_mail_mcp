@@ -178,7 +178,7 @@ fn selection_from(args: &GetSkillArgs) -> Selection {
 
 /// Build the error for a skill the catalog does not contain.
 fn unknown_skill(name: &str) -> MailMcpError {
-    let available = catalog().map(skill_names).unwrap_or_default();
+    let available = catalog().map_or_default(skill_names);
     MailMcpError::Validation(format!(
         "Unknown skill '{name}'. Available skills: {available}"
     ))

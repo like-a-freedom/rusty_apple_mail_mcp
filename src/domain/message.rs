@@ -73,7 +73,7 @@ fn percent_decode(input: &str) -> String {
         }
         i += 1;
     }
-    String::from_utf8_lossy(&result).into_owned()
+    String::from_utf8_lossy_owned(result)
 }
 
 fn hex_digit(byte: u8) -> Option<u8> {

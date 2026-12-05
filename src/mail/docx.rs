@@ -471,7 +471,7 @@ mod tests {
     #[test]
     fn test_docx_invalid_zip() {
         let result = docx_to_markdown(b"not a zip file");
-        assert!(matches!(result, Err(ExtractionError::InvalidZip)));
+        std::assert_matches!(result, Err(ExtractionError::InvalidZip));
     }
 
     #[test]
@@ -488,7 +488,7 @@ mod tests {
         }
 
         let result = docx_to_markdown(&buf.into_inner());
-        assert!(matches!(result, Err(ExtractionError::InvalidFormat(_))));
+        std::assert_matches!(result, Err(ExtractionError::InvalidFormat(_)));
     }
 
     #[test]
@@ -512,7 +512,7 @@ mod tests {
         }
 
         let result = docx_to_markdown(&buf.into_inner());
-        assert!(matches!(result, Err(ExtractionError::EmptyDocument)));
+        std::assert_matches!(result, Err(ExtractionError::EmptyDocument));
     }
 
     #[test]
@@ -673,7 +673,7 @@ mod tests {
         }
 
         let result = docx_to_markdown(&buf.into_inner());
-        assert!(matches!(result, Err(ExtractionError::XmlParse(_))));
+        std::assert_matches!(result, Err(ExtractionError::XmlParse(_)));
     }
 
     #[test]

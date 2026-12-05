@@ -242,7 +242,7 @@ fn search_messages_rejects_disallowed_explicit_account_filter() {
     )
     .unwrap_err();
 
-    assert!(matches!(err, MailMcpError::Validation(_)));
+    std::assert_matches!(err, MailMcpError::Validation(_));
     assert!(err.to_string().contains("excluded by APPLE_MAIL_ACCOUNT"));
 }
 
@@ -468,7 +468,7 @@ fn search_with_no_filters_returns_validation_error() {
     )
     .unwrap_err();
 
-    assert!(matches!(err, MailMcpError::Validation(_)));
+    std::assert_matches!(err, MailMcpError::Validation(_));
     assert!(err.to_string().contains("At least one filter"));
 }
 
@@ -605,7 +605,7 @@ fn get_message_blocks_disallowed_accounts() {
     )
     .unwrap_err();
 
-    assert!(matches!(err, MailMcpError::Validation(_)));
+    std::assert_matches!(err, MailMcpError::Validation(_));
     assert!(err.to_string().contains("excluded by APPLE_MAIL_ACCOUNT"));
 }
 
@@ -655,7 +655,7 @@ fn get_attachment_blocks_disallowed_accounts() {
     )
     .unwrap_err();
 
-    assert!(matches!(err, MailMcpError::Validation(_)));
+    std::assert_matches!(err, MailMcpError::Validation(_));
     assert!(err.to_string().contains("excluded by APPLE_MAIL_ACCOUNT"));
 }
 

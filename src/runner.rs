@@ -286,7 +286,7 @@ mod tests {
         let cli = Cli::parse_from(["test", "--mail-directory", "/nonexistent"]);
         let err =
             build_config(&config_overrides(&cli)).expect_err("should fail on missing directory");
-        assert!(matches!(err, MailMcpError::DatabaseNotFound { .. }));
+        std::assert_matches!(err, MailMcpError::DatabaseNotFound { .. });
     }
 
     #[test]
@@ -303,6 +303,6 @@ mod tests {
         ]);
         let err =
             build_config(&config_overrides(&cli)).expect_err("empty mail version should fail");
-        assert!(matches!(err, MailMcpError::Config(_)));
+        std::assert_matches!(err, MailMcpError::Config(_));
     }
 }

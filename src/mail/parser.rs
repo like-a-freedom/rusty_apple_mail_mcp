@@ -121,7 +121,7 @@ fn parse_emlx_internal(
         }
     })?;
 
-    let byte_count: usize = std::str::from_utf8(&file_bytes[..header_end])
+    let byte_count: usize = str::from_utf8(&file_bytes[..header_end])
         .map_err(|_| MailMcpError::BodyFileNotFound {
             path: path.to_path_buf(),
         })?
@@ -411,7 +411,7 @@ Hello, World!
         let emlx_path = temp_dir.path().join("nonexistent.emlx");
 
         let result = parse_emlx(&emlx_path);
-        assert!(matches!(result, Err(MailMcpError::BodyFileNotFound { .. })));
+        std::assert_matches!(result, Err(MailMcpError::BodyFileNotFound { .. }));
     }
 
     #[test]
@@ -461,7 +461,7 @@ Hello, World!
         fs::write(&emlx_path, emlx_content).unwrap();
 
         let result = parse_emlx(&emlx_path);
-        assert!(matches!(result, Err(MailMcpError::BodyFileNotFound { .. })));
+        std::assert_matches!(result, Err(MailMcpError::BodyFileNotFound { .. }));
     }
 
     #[test]
@@ -474,7 +474,7 @@ Hello, World!
         fs::write(&emlx_path, emlx_content).unwrap();
 
         let result = parse_emlx(&emlx_path);
-        assert!(matches!(result, Err(MailMcpError::BodyFileNotFound { .. })));
+        std::assert_matches!(result, Err(MailMcpError::BodyFileNotFound { .. }));
     }
 
     #[test]
@@ -487,7 +487,7 @@ Hello, World!
         fs::write(&emlx_path, emlx_content).unwrap();
 
         let result = parse_emlx(&emlx_path);
-        assert!(matches!(result, Err(MailMcpError::BodyFileNotFound { .. })));
+        std::assert_matches!(result, Err(MailMcpError::BodyFileNotFound { .. }));
     }
 
     #[test]
@@ -660,8 +660,8 @@ Hello, World!
 
         let err = read_file_bounded(&path, 16).unwrap_err();
 
-        assert!(
-            matches!(err, MailMcpError::Validation(ref msg) if msg.contains("too large")),
+        std::assert_matches!(
+            err, MailMcpError::Validation(ref msg) if msg.contains("too large"),
             "unexpected error: {err}"
         );
     }
@@ -673,7 +673,7 @@ Hello, World!
 
         let err = read_file_bounded(&path, 16).unwrap_err();
 
-        assert!(matches!(err, MailMcpError::BodyFileNotFound { .. }));
+        std::assert_matches!(err, MailMcpError::BodyFileNotFound { .. });
     }
 
     #[test]

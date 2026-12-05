@@ -65,7 +65,7 @@ pub struct HtmlExtractor;
 
 impl TextExtractor for HtmlExtractor {
     fn extract(&self, bytes: &[u8]) -> Result<String, ExtractionError> {
-        let text = std::str::from_utf8(bytes).map_err(|_| ExtractionError::Utf8Error)?;
+        let text = str::from_utf8(bytes).map_err(|_| ExtractionError::Utf8Error)?;
         Ok(crate::mail::html_to_markdown(text))
     }
 }
@@ -75,7 +75,7 @@ pub struct PlainTextExtractor;
 
 impl TextExtractor for PlainTextExtractor {
     fn extract(&self, bytes: &[u8]) -> Result<String, ExtractionError> {
-        let text = std::str::from_utf8(bytes).map_err(|_| ExtractionError::Utf8Error)?;
+        let text = str::from_utf8(bytes).map_err(|_| ExtractionError::Utf8Error)?;
         Ok(text.to_string())
     }
 }
@@ -85,7 +85,7 @@ pub struct Rfc822Extractor;
 
 impl TextExtractor for Rfc822Extractor {
     fn extract(&self, bytes: &[u8]) -> Result<String, ExtractionError> {
-        let text = std::str::from_utf8(bytes).map_err(|_| ExtractionError::Utf8Error)?;
+        let text = str::from_utf8(bytes).map_err(|_| ExtractionError::Utf8Error)?;
         Ok(text.to_string())
     }
 }

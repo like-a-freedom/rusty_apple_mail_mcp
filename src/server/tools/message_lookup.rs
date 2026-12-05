@@ -9,6 +9,7 @@ use crate::error::MailMcpError;
 use crate::mail::EmlxLocator;
 
 /// Result of resolving a message row with account visibility checks applied.
+#[derive(Debug)]
 pub(crate) enum AccessibleMessage {
     Found(MessageRow),
     NotFound,
@@ -126,8 +127,9 @@ mod tests {
 
         let result = load_accessible_message(&config, &repo, 1).expect("no db error");
 
-        assert!(
-            matches!(result, AccessibleMessage::BlockedAccount),
+        std::assert_matches!(
+            result,
+            AccessibleMessage::BlockedAccount,
             "messages without a mailbox must be blocked while an allowlist is active"
         );
     }
@@ -140,7 +142,7 @@ mod tests {
 
         let result = load_accessible_message(&config, &repo, 1).expect("no db error");
 
-        assert!(matches!(result, AccessibleMessage::BlockedAccount));
+        std::assert_matches!(result, AccessibleMessage::BlockedAccount);
     }
 
     #[test]
@@ -151,7 +153,7 @@ mod tests {
 
         let result = load_accessible_message(&config, &repo, 1).expect("no db error");
 
-        assert!(matches!(result, AccessibleMessage::Found(_)));
+        std::assert_matches!(result, AccessibleMessage::Found(_));
     }
 
     #[test]
@@ -162,6 +164,6 @@ mod tests {
 
         let result = load_accessible_message(&config, &repo, 1).expect("no db error");
 
-        assert!(matches!(result, AccessibleMessage::Found(_)));
+        std::assert_matches!(result, AccessibleMessage::Found(_));
     }
 }

@@ -332,7 +332,7 @@ mod tests {
     #[test]
     fn test_pptx_invalid_zip() {
         let result = pptx_to_text(b"not a zip file");
-        assert!(matches!(result, Err(ExtractionError::InvalidZip)));
+        std::assert_matches!(result, Err(ExtractionError::InvalidZip));
     }
 
     #[test]
@@ -349,7 +349,7 @@ mod tests {
         }
 
         let result = pptx_to_text(&buf.into_inner());
-        assert!(matches!(result, Err(ExtractionError::InvalidFormat(_))));
+        std::assert_matches!(result, Err(ExtractionError::InvalidFormat(_)));
     }
 
     #[test]
@@ -367,7 +367,7 @@ mod tests {
         }
 
         let result = pptx_to_text(&buf.into_inner());
-        assert!(matches!(result, Err(ExtractionError::XmlParse(_))));
+        std::assert_matches!(result, Err(ExtractionError::XmlParse(_)));
     }
 
     #[test]
@@ -435,6 +435,6 @@ mod tests {
 
         let result = pptx_to_text(&buf.into_inner());
         // Should fail because slide1.xml is missing
-        assert!(matches!(result, Err(ExtractionError::InvalidFormat(_))));
+        std::assert_matches!(result, Err(ExtractionError::InvalidFormat(_)));
     }
 }

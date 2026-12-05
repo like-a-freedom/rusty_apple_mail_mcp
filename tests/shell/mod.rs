@@ -9,7 +9,7 @@ pub fn shell_arguments(line: &str) -> Vec<String> {
     let mut started = false;
     for character in line.chars() {
         match character {
-            '"' => in_quotes = !in_quotes,
+            '"' => in_quotes.toggle(),
             character if character.is_whitespace() && !in_quotes => {
                 if started {
                     tokens.push(std::mem::take(&mut current));

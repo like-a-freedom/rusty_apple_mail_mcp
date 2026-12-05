@@ -244,7 +244,7 @@ mod tests {
     #[test]
     fn resolve_reference_rejects_an_unknown_reference() {
         let err = resolve_reference(skill(), "nope").expect_err("unknown reference");
-        assert!(matches!(err, MailMcpError::Validation(_)));
+        std::assert_matches!(err, MailMcpError::Validation(_));
         assert!(err.to_string().contains("references/cli-recipes.md"));
     }
 

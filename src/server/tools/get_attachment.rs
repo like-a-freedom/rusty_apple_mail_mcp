@@ -244,10 +244,9 @@ pub fn get_attachment_content_with_conn(
                 &format!("extracted_{}", raw_attachment.mime_type),
                 None,
             )?;
-            let window_text = std::str::from_utf8(
-                &text_bytes[window.offset..window.offset + window.bytes_returned],
-            )
-            .unwrap_or("");
+            let window_text =
+                str::from_utf8(&text_bytes[window.offset..window.offset + window.bytes_returned])
+                    .unwrap_or("");
             let result = GetAttachmentResult {
                 content_format: ContentFormat::ExtractedText,
                 content: Some(window_text.to_string()),
@@ -447,7 +446,7 @@ mod tests {
         let err =
             get_attachment_content_with_conn(&config, &repo, &test_locator(), params).unwrap_err();
 
-        assert!(matches!(err, MailMcpError::Validation(_)));
+        std::assert_matches!(err, MailMcpError::Validation(_));
         assert!(err.to_string().contains("Invalid attachment_id format"));
     }
 
@@ -466,7 +465,7 @@ mod tests {
         let err =
             get_attachment_content_with_conn(&config, &repo, &test_locator(), params).unwrap_err();
 
-        assert!(matches!(err, MailMcpError::MessageNotFound { .. }));
+        std::assert_matches!(err, MailMcpError::MessageNotFound { .. });
         assert!(err.to_string().contains("not found"));
     }
 
@@ -485,7 +484,7 @@ mod tests {
         let err =
             get_attachment_content_with_conn(&config, &repo, &test_locator(), params).unwrap_err();
 
-        assert!(matches!(err, MailMcpError::Validation(_)));
+        std::assert_matches!(err, MailMcpError::Validation(_));
         assert!(err.to_string().contains("excluded by APPLE_MAIL_ACCOUNT"));
     }
 
@@ -525,7 +524,7 @@ mod tests {
         let err =
             get_attachment_content_with_conn(&config, &repo, &test_locator(), params).unwrap_err();
 
-        assert!(matches!(err, MailMcpError::AttachmentNotFound { .. }));
+        std::assert_matches!(err, MailMcpError::AttachmentNotFound { .. });
         assert!(err.to_string().contains("not found"));
     }
 

@@ -182,28 +182,28 @@ fn process_table_element(table_node: scraper::ElementRef<'_>, output: &mut Strin
                         }
                     }
                 }
-                "thead" | "tbody" | "tfoot" => {
+                "thead" | "tbody" | "tfoot"
+                    if let Some(section_elem) = scraper::ElementRef::wrap(child) =>
+                {
                     // Process nested table sections
-                    if let Some(section_elem) = scraper::ElementRef::wrap(child) {
-                        for section_child in section_elem.children() {
-                            if let Node::Element(se) = section_child.value()
-                                && se.name() == "tr"
-                                && let Some(tr_ref) = scraper::ElementRef::wrap(section_child)
-                            {
-                                let mut cells = Vec::new();
-                                for cell_node in tr_ref.children() {
-                                    if let Node::Element(cell_elem) = cell_node.value()
-                                        && (cell_elem.name() == "td" || cell_elem.name() == "th")
-                                        && let Some(cell_ref) = scraper::ElementRef::wrap(cell_node)
-                                    {
-                                        let mut cell_text = String::new();
-                                        process_children_text(cell_ref, &mut cell_text);
-                                        cells.push(cell_text.trim().replace('\n', " "));
-                                    }
+                    for section_child in section_elem.children() {
+                        if let Node::Element(se) = section_child.value()
+                            && se.name() == "tr"
+                            && let Some(tr_ref) = scraper::ElementRef::wrap(section_child)
+                        {
+                            let mut cells = Vec::new();
+                            for cell_node in tr_ref.children() {
+                                if let Node::Element(cell_elem) = cell_node.value()
+                                    && (cell_elem.name() == "td" || cell_elem.name() == "th")
+                                    && let Some(cell_ref) = scraper::ElementRef::wrap(cell_node)
+                                {
+                                    let mut cell_text = String::new();
+                                    process_children_text(cell_ref, &mut cell_text);
+                                    cells.push(cell_text.trim().replace('\n', " "));
                                 }
-                                if !cells.is_empty() {
-                                    rows.push(cells);
-                                }
+                            }
+                            if !cells.is_empty() {
+                                rows.push(cells);
                             }
                         }
                     }

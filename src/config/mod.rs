@@ -82,11 +82,10 @@ impl MailConfig {
 mod tests {
     use super::*;
     use crate::accounts::AccountMetadata;
-    use once_cell::sync::Lazy;
-    use std::sync::Mutex;
+    use std::sync::{LazyLock, Mutex};
     use tempfile::TempDir;
 
-    static ENV_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
+    static ENV_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
     fn make_valid_config_inputs() -> (TempDir, PathBuf, String) {
         let temp_dir = TempDir::new().expect("temp dir");
