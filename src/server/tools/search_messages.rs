@@ -30,7 +30,8 @@ pub struct SearchMessagesParams {
     pub participant: Option<String>,
     /// Account identifier returned by `list_accounts` (for example, `ews://account-id`)
     pub account: Option<String>,
-    /// Mailbox name or fragment
+    /// Substring match against the mailbox URL path (subfolders included automatically;
+    /// percent-encode spaces or Unicode if stored encoded, e.g. `Sent%20Items`)
     pub mailbox: Option<String>,
     /// Maximum number of results (default 20, min 1, max 100)
     #[serde(default = "default_limit")]
@@ -86,7 +87,8 @@ pub struct SearchMessagesInput {
     pub participant: Option<String>,
     /// Account identifier returned by `list_accounts` (for example, `ews://account-id`)
     pub account: Option<String>,
-    /// Mailbox name or fragment
+    /// Substring match against the mailbox URL path (subfolders included automatically;
+    /// percent-encode spaces or Unicode if stored encoded, e.g. `Sent%20Items`)
     pub mailbox: Option<String>,
     /// Maximum number of results (default 20, min 1, max 100)
     #[serde(default = "default_limit")]

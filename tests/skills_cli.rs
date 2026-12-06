@@ -12,7 +12,7 @@ fn skills_subcommand_is_listed_in_help() {
     let output = cli().arg("--help").output().expect("run cli");
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("skills"));
-    assert!(stdout.contains("List bundled agent skills"));
+    assert!(stdout.contains("List or print bundled agent skills"));
 }
 
 #[test]

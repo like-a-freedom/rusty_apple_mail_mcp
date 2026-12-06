@@ -152,26 +152,26 @@ impl MailMcpServer {
         vec![
             Self::read_only_tool::<SearchMessagesInput, SearchMessagesOutput>(
                 "search_messages",
-                "Search Apple Mail by subject, date, sender, participant, account, or mailbox. \
-                 Returns id/subject/from/date/mailbox per result. At least one filter required \
-                 (subject_match alone is not one). limit must be 1-100 (default 20). \
-                 subject_match: tokens (default) or literal. include_total adds \
-                 total_matches (exact rows).",
+                "Search Apple Mail metadata (id, subject, from, date, mailbox). Use to find \
+                 message_id values; use list_accounts first to discover accounts/mailboxes, or \
+                 get_message if message_id is known. Requires at least one filter \
+                 (subject_match and include_total alone are not filters).",
             ),
             Self::read_only_tool::<ListAccountsParams, ListAccountsResponse>(
                 "list_accounts",
-                "List available mail accounts for search_messages. \
-                 Set include_mailboxes=true to get mailboxes grouped by account.",
+                "Discover mail accounts and optional mailbox lists (include_mailboxes=true). \
+                 Call first before passing account or mailbox filters to search_messages.",
             ),
             Self::read_only_tool::<GetMessageParams, GetMessageResponse>(
                 "get_message",
-                "Get email by message_id with body, recipients, attachments. \
-                 Body delivered via bounded content window. Recipients omitted by default.",
+                "Read one message's metadata, bounded body window, and attachment list by \
+                 message_id. Use search_messages first if message_id is unknown; use \
+                 get_attachment_content for attachment text.",
             ),
             Self::read_only_tool::<GetAttachmentParams, GetAttachmentResponse>(
                 "get_attachment_content",
-                "Extract text content from an attachment via bounded content window. \
-                 attachment_id format: \"{message_id}:{index}\" from get_message.",
+                "Extract text from an attachment as a bounded content window. \
+                 Call get_message first to obtain message_id and attachment_id.",
             ),
         ]
     }
@@ -218,21 +218,13 @@ impl ServerHandler for MailMcpServer {
                 env!("CARGO_PKG_VERSION"),
             ))
             .with_instructions(
-                "Read-only Apple Mail access. Four tools: list_accounts, search_messages, \
-                 get_message, get_attachment_content. \
-                 Workflow: list_accounts → search_messages (shortlist) → get_message \
-                 (body/attachments) → get_attachment_content. \
-                 Skip search if message_id is already known. \
-                 All content delivered via bounded windows. Pass offset and source_revision \
-                 to continue. \
-                 Scope = startup account allowlist (--scope-account). \
-                 Filter = per-call search constraint (search --account). \
-                 Partial/not_found responses include guidance; search limit is 1-100 \
-                 (default 20); subject_query matches as tokens by default, \
-                 subject_match=literal keeps the query verbatim; include_total=true adds \
-                 total_matches, the exact matching-row count. A not_found at a nonzero offset closes the traversal: \
-                 restart at offset 0 with the same Filters instead of broadening. \
-                 Restart at offset 0 on revision mismatch.",
+                "Read-only Apple Mail access. Workflow: list_accounts → search_messages → \
+                 get_message → get_attachment_content. Skip search_messages if message_id is \
+                 already known. Scope = startup account allowlist; Filter = per-call \
+                 search_messages constraint. Bodies and attachments arrive in bounded windows: \
+                 pass window.next_offset and window.source_revision to continue, or restart \
+                 at offset 0 on revision mismatch. Partial and not_found responses include \
+                 guidance for the next step.",
             )
     }
 
@@ -442,6 +434,39 @@ mod tests {
                 "Tool '{}' should have outputSchema",
                 tool.name
             );
+        }
+    }
+
+    #[test]
+    fn mcp_surface_follows_progressive_disclosure_and_documents_every_arg() {
+        let (_temp_dir, config) = create_temp_config();
+        let server = MailMcpServer::new(config).expect("server creation");
+        let info = server.get_info();
+        let info_json = serde_json::to_value(&info).expect("serialize server info");
+        let instructions = info_json["instructions"]
+            .as_str()
+            .expect("instructions string");
+
+        assert!(
+            !instructions.contains("--scope-account") && !instructions.contains("search --account"),
+            "MCP server instructions should not leak CLI flags: {instructions}"
+        );
+
+        let tools = MailMcpServer::tool_definitions();
+        for tool in &tools {
+            let schema = serde_json::to_value(tool).expect("serialize tool");
+            let properties = schema["inputSchema"]["properties"]
+                .as_object()
+                .expect("inputSchema properties");
+            for (arg_name, arg_schema) in properties {
+                let desc = arg_schema["description"].as_str().unwrap_or("");
+                assert!(
+                    !desc.is_empty(),
+                    "Tool '{}' argument '{}' must have a schema description",
+                    tool.name,
+                    arg_name
+                );
+            }
         }
     }
 

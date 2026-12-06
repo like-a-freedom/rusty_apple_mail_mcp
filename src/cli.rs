@@ -47,7 +47,7 @@ pub enum Command {
     GetMessage(GetMessageArgs),
     /// Get attachment content
     GetAttachment(GetAttachmentArgs),
-    /// List bundled agent skills
+    /// List or print bundled agent skills
     Skills(skills::SkillsArgs),
 }
 
@@ -62,7 +62,7 @@ pub struct ListAccountsArgs {
 /// Arguments for search_messages command.
 #[derive(Debug, Parser)]
 pub struct SearchArgs {
-    /// Text to search in subject (partial match, case-insensitive)
+    /// Text to search in subject (tokens by default; exact substring with --subject-match literal)
     #[arg(long)]
     pub subject_query: Option<String>,
     /// Start of date range (YYYY-MM-DD, inclusive)
@@ -77,7 +77,7 @@ pub struct SearchArgs {
     /// Recipient email address (To/CC exact match)
     #[arg(long)]
     pub participant: Option<String>,
-    /// Account identifier
+    /// Account identifier from list-accounts (per-call Filter)
     #[arg(long)]
     pub account: Option<String>,
     /// Substring match against the mailbox URL path (subfolders included automatically;
@@ -113,7 +113,7 @@ pub struct GetMessageArgs {
     /// Byte offset for content window continuation
     #[arg(long, default_value = "0")]
     pub offset: usize,
-    /// Maximum bytes per content window
+    /// Maximum bytes per content window (max 65536)
     #[arg(long, default_value_t = crate::server::content_delivery::DEFAULT_WINDOW_BYTES)]
     pub limit: usize,
     /// Source revision from a previous content window
@@ -133,7 +133,7 @@ pub struct GetAttachmentArgs {
     /// Byte offset for content window continuation
     #[arg(long, default_value = "0")]
     pub offset: usize,
-    /// Maximum bytes per content window
+    /// Maximum bytes per content window (max 65536)
     #[arg(long, default_value_t = crate::server::content_delivery::DEFAULT_WINDOW_BYTES)]
     pub limit: usize,
     /// Source revision from a previous content window
