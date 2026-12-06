@@ -225,7 +225,7 @@ fn search_messages_rejects_disallowed_explicit_account_filter() {
     let db_path = config.envelope_db_path();
     let _conn = make_test_db(&db_path);
 
-    let err = search_messages(
+    let disallowed_err = search_messages(
         &config,
         SearchMessagesParams {
             subject_query: Some("Q3".to_string()),
@@ -233,7 +233,7 @@ fn search_messages_rejects_disallowed_explicit_account_filter() {
             date_to: None,
             sender: None,
             participant: None,
-            account: Some("imap://account-a".to_string()),
+            account: Some("Personal Gmail".to_string()),
             mailbox: None,
             limit: 20,
             include_body_preview: false,
@@ -242,8 +242,35 @@ fn search_messages_rejects_disallowed_explicit_account_filter() {
     )
     .unwrap_err();
 
-    std::assert_matches!(err, MailMcpError::Validation(_));
-    assert!(err.to_string().contains("excluded by APPLE_MAIL_ACCOUNT"));
+    let unknown_err = search_messages(
+        &config,
+        SearchMessagesParams {
+            subject_query: Some("Q3".to_string()),
+            date_from: None,
+            date_to: None,
+            sender: None,
+            participant: None,
+            account: Some("NoSuchAccount".to_string()),
+            mailbox: None,
+            limit: 20,
+            include_body_preview: false,
+            offset: 0,
+        },
+    )
+    .unwrap_err();
+
+    std::assert_matches!(disallowed_err, MailMcpError::Validation(_));
+    let disallowed_msg = disallowed_err.to_string();
+    assert!(
+        !disallowed_msg.contains("imap://account-a") && !disallowed_msg.contains("excluded"),
+        "out-of-scope account error must not disclose canonical ID: {disallowed_msg}"
+    );
+    assert_eq!(
+        disallowed_msg.replace("Personal Gmail", "<SELECTOR>"),
+        unknown_err
+            .to_string()
+            .replace("NoSuchAccount", "<SELECTOR>")
+    );
 }
 
 #[test]
@@ -587,7 +614,7 @@ fn get_message_blocks_disallowed_accounts() {
     let _conn = make_test_db(&db_path);
 
     let (repo, store) = open_repo_store(&config);
-    let err = get_message(
+    let blocked_err = get_message(
         &repo,
         &store,
         &config,
@@ -596,7 +623,6 @@ fn get_message_blocks_disallowed_accounts() {
             message_id: "1".to_string(),
             include_body: false,
             include_attachments_summary: false,
-
             include_recipients: false,
             offset: 0,
             limit: 8192,
@@ -605,8 +631,29 @@ fn get_message_blocks_disallowed_accounts() {
     )
     .unwrap_err();
 
-    std::assert_matches!(err, MailMcpError::Validation(_));
-    assert!(err.to_string().contains("excluded by APPLE_MAIL_ACCOUNT"));
+    let missing_err = get_message(
+        &repo,
+        &store,
+        &config,
+        &test_locator(),
+        GetMessageParams {
+            message_id: "9999".to_string(),
+            include_body: false,
+            include_attachments_summary: false,
+            include_recipients: false,
+            offset: 0,
+            limit: 8192,
+            source_revision: None,
+        },
+    )
+    .unwrap_err();
+
+    std::assert_matches!(blocked_err, MailMcpError::MessageNotFound { ref id } if id == "1");
+    std::assert_matches!(missing_err, MailMcpError::MessageNotFound { ref id } if id == "9999");
+    assert_eq!(
+        blocked_err.to_string().replace('1', "<ID>"),
+        missing_err.to_string().replace("9999", "<ID>")
+    );
 }
 
 #[test]
@@ -640,7 +687,7 @@ fn get_attachment_blocks_disallowed_accounts() {
     );
 
     let (repo, store) = open_repo_store(&config);
-    let err = get_attachment_content(
+    let blocked_err = get_attachment_content(
         &repo,
         &store,
         &config,
@@ -655,8 +702,27 @@ fn get_attachment_blocks_disallowed_accounts() {
     )
     .unwrap_err();
 
-    std::assert_matches!(err, MailMcpError::Validation(_));
-    assert!(err.to_string().contains("excluded by APPLE_MAIL_ACCOUNT"));
+    let missing_err = get_attachment_content(
+        &repo,
+        &store,
+        &config,
+        &test_locator(),
+        GetAttachmentParams {
+            attachment_id: "9999:0".to_string(),
+            message_id: "9999".to_string(),
+            offset: 0,
+            limit: rusty_apple_mail_mcp::DEFAULT_WINDOW_BYTES,
+            source_revision: None,
+        },
+    )
+    .unwrap_err();
+
+    std::assert_matches!(blocked_err, MailMcpError::MessageNotFound { ref id } if id == "1");
+    std::assert_matches!(missing_err, MailMcpError::MessageNotFound { ref id } if id == "9999");
+    assert_eq!(
+        blocked_err.to_string().replace('1', "<ID>"),
+        missing_err.to_string().replace("9999", "<ID>")
+    );
 }
 
 #[test]

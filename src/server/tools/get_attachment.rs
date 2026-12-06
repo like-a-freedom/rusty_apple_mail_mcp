@@ -12,9 +12,7 @@ use crate::mail::EmlxLocator;
 use crate::mail::extract::extract_text;
 use crate::mail::parse_emlx;
 use crate::server::tools::ResponseOutcome;
-use crate::server::tools::message_lookup::{
-    AccessibleMessage, load_accessible_message, locate_message_file,
-};
+use crate::server::tools::message_lookup::{load_accessible_message, locate_message_file};
 
 /// Parameters for the `get_attachment_content` tool.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -161,18 +159,10 @@ pub fn get_attachment_content_with_conn(
         ));
     }
 
-    let row = match load_accessible_message(config, repo, message_id)? {
-        AccessibleMessage::Found(row) => row,
-        AccessibleMessage::NotFound => {
-            return Err(MailMcpError::MessageNotFound {
-                id: params.message_id,
-            });
-        }
-        AccessibleMessage::BlockedAccount => {
-            return Err(MailMcpError::Validation(
-                "This attachment belongs to an account excluded by APPLE_MAIL_ACCOUNT.".to_string(),
-            ));
-        }
+    let Some(row) = load_accessible_message(config, repo, message_id)? else {
+        return Err(MailMcpError::MessageNotFound {
+            id: params.message_id,
+        });
     };
 
     let Some(emlx_path) = locate_message_file(locator, config, &row) else {
@@ -470,22 +460,39 @@ mod tests {
     }
 
     #[test]
-    fn get_attachment_content_with_conn_blocked_account() {
+    fn get_attachment_content_with_conn_out_of_scope_is_indistinguishable_from_not_found() {
         let (temp_dir, repo) = make_test_repo();
         let config = make_test_config(&temp_dir, Some(vec!["ews://other-account".to_string()]));
-        let params = GetAttachmentParams {
+        let blocked_params = GetAttachmentParams {
             attachment_id: "1:0".to_string(),
             message_id: "1".to_string(),
             offset: 0,
             limit: crate::server::content_delivery::DEFAULT_WINDOW_BYTES,
             source_revision: None,
         };
+        let missing_params = GetAttachmentParams {
+            attachment_id: "999:0".to_string(),
+            message_id: "999".to_string(),
+            ..blocked_params.clone()
+        };
 
-        let err =
-            get_attachment_content_with_conn(&config, &repo, &test_locator(), params).unwrap_err();
+        let blocked_err =
+            get_attachment_content_with_conn(&config, &repo, &test_locator(), blocked_params)
+                .unwrap_err();
+        let missing_err =
+            get_attachment_content_with_conn(&config, &repo, &test_locator(), missing_params)
+                .unwrap_err();
 
-        std::assert_matches!(err, MailMcpError::Validation(_));
-        assert!(err.to_string().contains("excluded by APPLE_MAIL_ACCOUNT"));
+        std::assert_matches!(blocked_err, MailMcpError::MessageNotFound { ref id } if id == "1");
+        std::assert_matches!(missing_err, MailMcpError::MessageNotFound { ref id } if id == "999");
+        assert_eq!(
+            crate::error::ErrorKind::from(&blocked_err),
+            crate::error::ErrorKind::from(&missing_err)
+        );
+        assert_eq!(
+            blocked_err.to_string().replace('1', "<ID>"),
+            missing_err.to_string().replace("999", "<ID>")
+        );
     }
 
     #[test]

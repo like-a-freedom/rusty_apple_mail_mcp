@@ -459,13 +459,17 @@ fn load_search_metadata(
         .collect())
 }
 
-/// Resolve a human-friendly account filter value to a canonical account ID,
-/// intersecting with the Scope (allowed accounts) when present.
+/// Resolve a human-friendly account filter value to a canonical account ID
+/// against the authorized Scope only.
+///
+/// Filtering `account_metadata` to `allowed_account_ids` before selector
+/// resolution ensures unauthorized accounts are never disclosed by error
+/// messages or ambiguity failures.
 ///
 /// Returns `Ok(None)` when no filter is provided (no restriction needed).
-/// Returns `Ok(Some(canonical_id))` when the filter resolves and passes the Scope.
-/// Returns `Err(MailMcpError::Validation)` with guidance when the filter cannot
-/// be resolved or falls outside the Scope.
+/// Returns `Ok(Some(canonical_id))` when the filter resolves within Scope.
+/// Returns `Err(MailMcpError::Validation)` with identical guidance for both
+/// unknown and out-of-scope account selectors.
 fn resolve_account_filter(
     filter_value: Option<&str>,
     account_metadata: &std::collections::HashMap<String, crate::accounts::AccountMetadata>,
@@ -483,30 +487,32 @@ fn resolve_account_filter(
         )));
     }
 
-    let resolved =
-        crate::accounts::resolve_account_selectors(&[value.to_string()], account_metadata)
-            .map_err(|_| {
-                MailMcpError::Validation(format!(
-                    "Account filter \"{value}\" did not match any known account. \
-                     Use list_accounts to see available account names, emails, or IDs."
-                ))
-            })?;
+    let scoped_metadata: std::borrow::Cow<
+        '_,
+        std::collections::HashMap<String, crate::accounts::AccountMetadata>,
+    > = match allowed_account_ids {
+        Some(allowed) => std::borrow::Cow::Owned(
+            account_metadata
+                .iter()
+                .filter(|(id, _)| allowed.iter().any(|allowed_id| allowed_id == *id))
+                .map(|(id, meta)| (id.clone(), meta.clone()))
+                .collect(),
+        ),
+        None => std::borrow::Cow::Borrowed(account_metadata),
+    };
 
-    let canonical = resolved.into_iter().next().ok_or_else(|| {
+    let not_matched = || {
         MailMcpError::Validation(format!(
-            "Account filter \"{value}\" did not match any known account. \
+            "Account filter \"{value}\" did not match any available account. \
              Use list_accounts to see available account names, emails, or IDs."
         ))
-    })?;
+    };
 
-    if let Some(allowed) = allowed_account_ids
-        && !allowed.iter().any(|a| a == &canonical)
-    {
-        return Err(MailMcpError::Validation(format!(
-            "Account filter \"{value}\" resolved to {canonical}, which is excluded by APPLE_MAIL_ACCOUNT. \
-             Use list_accounts to see available account names, emails, or IDs."
-        )));
-    }
+    let resolved =
+        crate::accounts::resolve_account_selectors(&[value.to_string()], scoped_metadata.as_ref())
+            .map_err(|_| not_matched())?;
+
+    let canonical = resolved.into_iter().next().ok_or_else(not_matched)?;
 
     Ok(Some(canonical))
 }
@@ -1348,16 +1354,42 @@ mod tests {
     }
 
     #[test]
-    fn resolve_account_filter_outside_scope_returns_validation_error() {
+    fn resolve_account_filter_outside_scope_is_indistinguishable_from_unknown() {
         let metadata = make_metadata([
             ("ews://work", "Work Email", "user@work.example.com"),
             ("imap://personal", "Gmail", "me@gmail.com"),
         ]);
         let allowed = Some(vec!["ews://work".to_string()]);
-        let err = resolve_account_filter(Some("Gmail"), &metadata, allowed.as_deref()).unwrap_err();
-        let msg = err.to_string();
-        assert!(msg.contains("excluded"), "should mention exclusion: {msg}");
-        assert!(msg.contains("list_accounts"), "should guide user: {msg}");
+        let out_of_scope =
+            resolve_account_filter(Some("Gmail"), &metadata, allowed.as_deref()).unwrap_err();
+        let unknown = resolve_account_filter(Some("NoSuchAccount"), &metadata, allowed.as_deref())
+            .unwrap_err();
+
+        let out_msg = out_of_scope.to_string();
+        let unknown_msg = unknown.to_string();
+        assert!(
+            !out_msg.contains("imap://personal") && !out_msg.contains("excluded"),
+            "must not disclose unauthorized canonical ID or exclusion: {out_msg}"
+        );
+        assert_eq!(
+            out_msg.replace("Gmail", "<SELECTOR>"),
+            unknown_msg.replace("NoSuchAccount", "<SELECTOR>")
+        );
+        assert!(
+            out_msg.contains("list_accounts"),
+            "should guide user: {out_msg}"
+        );
+    }
+
+    #[test]
+    fn resolve_account_filter_when_selector_matches_in_and_out_of_scope_then_resolves_in_scope() {
+        let metadata = make_metadata([
+            ("ews://work", "Gmail", "user@work.example.com"),
+            ("imap://personal", "Gmail", "me@gmail.com"),
+        ]);
+        let allowed = Some(vec!["ews://work".to_string()]);
+        let result = resolve_account_filter(Some("Gmail"), &metadata, allowed.as_deref()).unwrap();
+        assert_eq!(result.as_deref(), Some("ews://work"));
     }
 
     #[test]

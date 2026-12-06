@@ -65,7 +65,7 @@ fn classify_validation(msg: &str) -> ErrorKind {
         ErrorKind::MissingFilter
     } else if msg.contains("limit must be") || msg.contains("limit must") {
         ErrorKind::BadLimit
-    } else if msg.contains("Account filter") || msg.contains("excluded by APPLE_MAIL_ACCOUNT") {
+    } else if msg.contains("Account filter") {
         ErrorKind::AccountFilterInvalid
     } else if msg.contains("body file not found") {
         ErrorKind::IoFailure
@@ -436,17 +436,8 @@ mod tests {
     #[test]
     fn error_kind_account_filter_invalid() {
         let err = MailMcpError::Validation(
-            "Account filter \"NoSuchAccount\" did not match any known account. \
+            "Account filter \"NoSuchAccount\" did not match any available account. \
              Use list_accounts to see available account names, emails, or IDs."
-                .to_string(),
-        );
-        assert_eq!(ErrorKind::from(&err), ErrorKind::AccountFilterInvalid);
-    }
-
-    #[test]
-    fn error_kind_account_filter_excluded() {
-        let err = MailMcpError::Validation(
-            "Account filter \"Gmail\" resolved to imap://personal, which is excluded by APPLE_MAIL_ACCOUNT."
                 .to_string(),
         );
         assert_eq!(ErrorKind::from(&err), ErrorKind::AccountFilterInvalid);
@@ -474,14 +465,6 @@ mod tests {
         let json = serde_json::to_value(&envelope).unwrap();
         assert_eq!(json["error_kind"], "usage_error");
         assert_eq!(json["guidance"], "Fix the request parameters and retry.");
-    }
-
-    #[test]
-    fn error_kind_excluded_account_is_account_filter_invalid() {
-        let err = MailMcpError::Validation(
-            "This message belongs to an account excluded by APPLE_MAIL_ACCOUNT.".to_string(),
-        );
-        assert_eq!(ErrorKind::from(&err), ErrorKind::AccountFilterInvalid);
     }
 
     #[test]
@@ -541,13 +524,15 @@ mod tests {
     }
 
     #[test]
-    fn guidance_for_excluded_account_points_at_the_scope() {
+    fn guidance_for_account_filter_invalid_points_at_list_accounts() {
         let err = MailMcpError::Validation(
-            "This message belongs to an account excluded by APPLE_MAIL_ACCOUNT.".to_string(),
+            "Account filter \"Gmail\" did not match any available account. \
+             Use list_accounts to see available account names, emails, or IDs."
+                .to_string(),
         );
         let envelope = CliErrorResponse::from_error(&err);
         let json = serde_json::to_value(&envelope).unwrap();
         assert_eq!(json["error_kind"], "account_filter_invalid");
-        assert!(json["guidance"].as_str().unwrap().contains("scope"));
+        assert!(json["guidance"].as_str().unwrap().contains("list_accounts"));
     }
 }

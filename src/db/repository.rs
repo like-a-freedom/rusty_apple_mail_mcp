@@ -193,9 +193,7 @@ impl MailRepository for FakeMailRepository {
                     .is_some_and(|u| u.starts_with(&format!("{account}/")))
             });
         }
-        if let Some(allowed) = &params.allowed_accounts
-            && !allowed.is_empty()
-        {
+        if let Some(allowed) = &params.allowed_accounts {
             results.retain(|m| {
                 m.mailbox_url
                     .as_ref()

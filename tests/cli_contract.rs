@@ -216,6 +216,128 @@ fn get_message_when_mailbox_url_is_invalid_then_returns_partial_outcome() {
     }
 }
 
+fn seed_accounts_db(home: &std::path::Path) {
+    let accounts_dir = home.join("Library").join("Accounts");
+    std::fs::create_dir_all(&accounts_dir).expect("accounts dir");
+    let conn =
+        rusqlite::Connection::open(accounts_dir.join("Accounts4.sqlite")).expect("accounts db");
+    conn.execute_batch(
+        r#"
+        CREATE TABLE ZACCOUNTTYPE (
+            Z_PK INTEGER PRIMARY KEY,
+            ZIDENTIFIER TEXT,
+            ZACCOUNTTYPEDESCRIPTION TEXT
+        );
+        CREATE TABLE ZACCOUNT (
+            Z_PK INTEGER PRIMARY KEY,
+            ZACCOUNTDESCRIPTION TEXT,
+            ZUSERNAME TEXT,
+            ZIDENTIFIER TEXT,
+            ZACCOUNTTYPE INTEGER
+        );
+        CREATE TABLE ZACCOUNTPROPERTY (
+            ZOWNER INTEGER,
+            ZKEY TEXT,
+            ZVALUE BLOB
+        );
+        INSERT INTO ZACCOUNTTYPE VALUES
+            (1, 'com.apple.account.IMAP', 'IMAP'),
+            (2, 'com.apple.account.Exchange', 'Exchange');
+        INSERT INTO ZACCOUNT VALUES
+            (1, 'Personal Gmail', 'personal@example.com', 'account-a', 1),
+            (2, 'Work Email', 'user@work.example.com', 'account-b', 2);
+        "#,
+    )
+    .expect("seed accounts db");
+}
+
+#[test]
+fn get_message_and_attachment_out_of_scope_match_not_found_exit_code_and_envelope() {
+    let (temp_dir, mail_directory, mail_version) = seed_mail();
+    seed_accounts_db(temp_dir.path());
+
+    let run_cli = |extra_args: &[&str]| {
+        cli()
+            .args([
+                "--mail-directory",
+                &mail_directory,
+                "--mail-version",
+                &mail_version,
+                "--scope-account",
+                "Work Email",
+            ])
+            .args(extra_args)
+            .env("HOME", temp_dir.path())
+            .env_remove("APPLE_MAIL_ACCOUNT")
+            .output()
+            .expect("run cli")
+    };
+
+    let parse_last_stderr = |output: &std::process::Output| -> serde_json::Value {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let last = stderr.lines().last().expect("stderr error line");
+        serde_json::from_str(last).expect("JSON error envelope")
+    };
+
+    let out_of_scope = run_cli(&["get-message", "--message-id", "1"]);
+    let nonexistent = run_cli(&["get-message", "--message-id", "9999"]);
+    assert_eq!(out_of_scope.status.code(), Some(3));
+    assert_eq!(nonexistent.status.code(), Some(3));
+    assert!(out_of_scope.stdout.is_empty());
+    assert!(nonexistent.stdout.is_empty());
+
+    let scope_env = parse_last_stderr(&out_of_scope);
+    let missing_env = parse_last_stderr(&nonexistent);
+    assert_eq!(scope_env["error_kind"], "message_not_found");
+    assert_eq!(scope_env["error_kind"], missing_env["error_kind"]);
+    assert_eq!(
+        scope_env["message"].as_str().unwrap().replace('1', "<ID>"),
+        missing_env["message"]
+            .as_str()
+            .unwrap()
+            .replace("9999", "<ID>")
+    );
+
+    let att_scope = run_cli(&[
+        "get-attachment",
+        "--message-id",
+        "1",
+        "--attachment-id",
+        "1:0",
+    ]);
+    let att_missing = run_cli(&[
+        "get-attachment",
+        "--message-id",
+        "9999",
+        "--attachment-id",
+        "9999:0",
+    ]);
+    assert_eq!(att_scope.status.code(), Some(3));
+    assert_eq!(att_missing.status.code(), Some(3));
+    assert_eq!(
+        parse_last_stderr(&att_scope)["error_kind"],
+        parse_last_stderr(&att_missing)["error_kind"]
+    );
+
+    let acct_scope = run_cli(&["search", "--account", "Personal Gmail"]);
+    let acct_unknown = run_cli(&["search", "--account", "NoSuchAccount"]);
+    assert_eq!(acct_scope.status.code(), Some(2));
+    assert_eq!(acct_unknown.status.code(), Some(2));
+    let acct_scope_env = parse_last_stderr(&acct_scope);
+    let acct_unknown_env = parse_last_stderr(&acct_unknown);
+    assert_eq!(acct_scope_env["error_kind"], "account_filter_invalid");
+    assert_eq!(acct_scope_env["error_kind"], acct_unknown_env["error_kind"]);
+    let acct_scope_msg = acct_scope_env["message"].as_str().unwrap();
+    assert!(!acct_scope_msg.contains("imap://account-a"));
+    assert_eq!(
+        acct_scope_msg.replace("Personal Gmail", "<SELECTOR>"),
+        acct_unknown_env["message"]
+            .as_str()
+            .unwrap()
+            .replace("NoSuchAccount", "<SELECTOR>")
+    );
+}
+
 #[test]
 fn list_accounts_prints_json_on_stdout_and_exits_zero() {
     let (_temp_dir, mail_directory, mail_version) = seed_mail();

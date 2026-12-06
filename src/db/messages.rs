@@ -274,15 +274,19 @@ fn build_search_predicate(
     if let Some(account_id) = account {
         conditions.push("mb.url LIKE ?".to_string());
         params.push(Box::new(format!("{account_id}/%")));
-    } else if let Some(account_ids) = allowed_accounts
-        && !account_ids.is_empty()
-    {
-        let account_conditions = std::iter::repeat_n("mb.url LIKE ?", account_ids.len())
-            .collect::<Vec<_>>()
-            .join(" OR ");
-        conditions.push(format!("({account_conditions})"));
-        for account_id in account_ids {
-            params.push(Box::new(format!("{account_id}/%")));
+    }
+
+    if let Some(account_ids) = allowed_accounts {
+        if account_ids.is_empty() {
+            conditions.push("1 = 0".to_string());
+        } else {
+            let account_conditions = std::iter::repeat_n("mb.url LIKE ?", account_ids.len())
+                .collect::<Vec<_>>()
+                .join(" OR ");
+            conditions.push(format!("({account_conditions})"));
+            for account_id in account_ids {
+                params.push(Box::new(format!("{account_id}/%")));
+            }
         }
     }
 

@@ -8,15 +8,10 @@ use crate::db::MessageRow;
 use crate::error::MailMcpError;
 use crate::mail::EmlxLocator;
 
-/// Result of resolving a message row with account visibility checks applied.
-#[derive(Debug)]
-pub(crate) enum AccessibleMessage {
-    Found(MessageRow),
-    NotFound,
-    BlockedAccount,
-}
-
-/// Load a message row and reject messages that belong to filtered accounts.
+/// Load a message row only if it exists and belongs to an allowed account.
+///
+/// Out-of-scope messages return `Ok(None)` so callers cannot distinguish
+/// between nonexistent messages and messages excluded by Scope.
 ///
 /// # Errors
 ///
@@ -25,13 +20,13 @@ pub(crate) fn load_accessible_message(
     config: &MailConfig,
     repo: &dyn MailRepository,
     message_id: i64,
-) -> Result<AccessibleMessage, MailMcpError> {
+) -> Result<Option<MessageRow>, MailMcpError> {
     let Some(row) = repo.get_message(message_id)? else {
-        return Ok(AccessibleMessage::NotFound);
+        return Ok(None);
     };
 
     // Fail closed: with an allowlist active, a message without a mailbox URL
-    // cannot be attributed to an allowed account and must stay blocked.
+    // cannot be attributed to an allowed account and must stay invisible.
     let in_scope = row
         .mailbox_url
         .as_deref()
@@ -39,10 +34,10 @@ pub(crate) fn load_accessible_message(
         .unwrap_or_else(|| config.allowed_account_ids().is_none());
 
     if !in_scope {
-        return Ok(AccessibleMessage::BlockedAccount);
+        return Ok(None);
     }
 
-    Ok(AccessibleMessage::Found(row))
+    Ok(Some(row))
 }
 
 /// Resolve the on-disk `.emlx` path for a message row using all known hints.
@@ -120,29 +115,41 @@ mod tests {
     }
 
     #[test]
-    fn load_accessible_message_blocks_null_mailbox_url_when_scope_set() {
+    fn load_accessible_message_hides_null_mailbox_url_when_scope_set() {
         let temp_dir = TempDir::new().expect("temp dir");
         let config = make_test_config(&temp_dir, Some(vec!["ews://work".to_string()]));
         let repo = repo_with_message(None);
 
         let result = load_accessible_message(&config, &repo, 1).expect("no db error");
 
-        std::assert_matches!(
-            result,
-            AccessibleMessage::BlockedAccount,
-            "messages without a mailbox must be blocked while an allowlist is active"
+        assert!(
+            result.is_none(),
+            "messages without a mailbox must be invisible while an allowlist is active"
         );
     }
 
     #[test]
-    fn load_accessible_message_blocks_unparseable_mailbox_url_when_scope_set() {
+    fn load_accessible_message_hides_unparseable_mailbox_url_when_scope_set() {
         let temp_dir = TempDir::new().expect("temp dir");
         let config = make_test_config(&temp_dir, Some(vec!["ews://work".to_string()]));
         let repo = repo_with_message(Some("no-scheme".to_string()));
 
         let result = load_accessible_message(&config, &repo, 1).expect("no db error");
 
-        std::assert_matches!(result, AccessibleMessage::BlockedAccount);
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn load_accessible_message_hides_out_of_scope_account_identical_to_missing() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let config = make_test_config(&temp_dir, Some(vec!["ews://work".to_string()]));
+        let repo = repo_with_message(Some("imap://personal/INBOX".to_string()));
+
+        let out_of_scope = load_accessible_message(&config, &repo, 1).expect("no db error");
+        let nonexistent = load_accessible_message(&config, &repo, 999).expect("no db error");
+
+        assert!(out_of_scope.is_none());
+        assert!(nonexistent.is_none());
     }
 
     #[test]
@@ -153,7 +160,7 @@ mod tests {
 
         let result = load_accessible_message(&config, &repo, 1).expect("no db error");
 
-        std::assert_matches!(result, AccessibleMessage::Found(_));
+        assert!(result.is_some());
     }
 
     #[test]
@@ -164,6 +171,6 @@ mod tests {
 
         let result = load_accessible_message(&config, &repo, 1).expect("no db error");
 
-        std::assert_matches!(result, AccessibleMessage::Found(_));
+        assert!(result.is_some());
     }
 }
