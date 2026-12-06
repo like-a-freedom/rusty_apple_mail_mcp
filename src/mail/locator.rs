@@ -1165,18 +1165,17 @@ mod tests {
     }
 
     #[test]
-    fn locate_emlx_prefers_account_specific_directory_hint_additional() {
+    fn locate_emlx_when_account_dir_uses_fallback_name_then_finds_message() {
         let temp_dir = tempfile::tempdir().unwrap();
         let mail_version = "V10";
         let account_dir = "IMAP-test@example.com";
-        let mailbox_name = "INBOX.mbox";
         let message_rowid = 999;
 
         let messages_dir = temp_dir
             .path()
             .join(mail_version)
             .join(account_dir)
-            .join(mailbox_name)
+            .join("INBOX.mbox")
             .join("Messages");
         std::fs::create_dir_all(&messages_dir).unwrap();
 
@@ -1189,11 +1188,60 @@ mod tests {
         let result = locator.locate_emlx(
             temp_dir.path(),
             mail_version,
-            &format!("imap://test@example.com/{mailbox_name}"),
+            "imap://test@example.com/INBOX",
             message_rowid,
         );
 
-        assert!(result.is_some() || result.is_none());
+        assert_eq!(result, Some(emlx_path));
+    }
+
+    #[test]
+    fn build_mailbox_path_when_nested_with_percent_literal_then_does_not_double_decode() {
+        let parsed = MailboxUrl::parse("imap://account-a/%C3%89quipe/Notes%2520finales")
+            .expect("valid mailbox URL");
+        let built = build_mailbox_path(PathBuf::from("/mail/V10/account-a"), parsed.segments());
+        assert_eq!(
+            built,
+            PathBuf::from("/mail/V10/account-a/Équipe.mbox/Notes%20finales.mbox")
+        );
+    }
+
+    #[test]
+    fn candidate_mailbox_directories_when_url_is_invalid_then_returns_empty() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        for url in [
+            "",
+            "imap://account-a/%FF",
+            "imap://account-a/one%2Ftwo",
+            "imap://../INBOX",
+        ] {
+            assert!(
+                candidate_mailbox_directories(temp_dir.path(), url).is_empty(),
+                "expected no candidates for invalid URL: {url}"
+            );
+        }
+    }
+
+    #[test]
+    fn candidate_mailbox_directories_when_multiple_roots_exist_then_prioritizes_account_host() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(temp_dir.path().join("account-a")).unwrap();
+        fs::create_dir_all(temp_dir.path().join("other-account")).unwrap();
+
+        let candidates =
+            candidate_mailbox_directories(temp_dir.path(), "imap://account-a/Sent%20Items");
+        assert_eq!(
+            candidates.first(),
+            Some(&temp_dir.path().join("account-a").join("Sent Items.mbox"))
+        );
+        assert!(
+            candidates.contains(
+                &temp_dir
+                    .path()
+                    .join("other-account")
+                    .join("Sent Items.mbox")
+            )
+        );
     }
 
     #[test]
