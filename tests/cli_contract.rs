@@ -8,7 +8,8 @@ mod support;
 
 use std::process::Command;
 
-use support::{make_test_config, seed_emlx_in_account};
+use rusty_apple_mail_mcp::config::MailConfig;
+use support::{make_test_config, make_test_db, seed_emlx_in_account, seed_emlx_in_nested_mailbox};
 use tempfile::TempDir;
 
 /// Build a command that runs the built binary.
@@ -50,6 +51,83 @@ fn cli_reports_the_package_version() {
         stdout.contains(env!("CARGO_PKG_VERSION")),
         "expected the package version in: {stdout}"
     );
+}
+
+#[test]
+fn get_message_when_mailbox_url_contains_escapes_or_unicode_then_returns_body() {
+    let cases: &[(&str, &[&str])] = &[
+        ("Sent%20Items", &["Sent Items"]),
+        ("%C3%89l%C3%A9ments", &["Éléments"]),
+        ("E%CC%81le%CC%81ments", &["E\u{301}le\u{301}ments"]),
+        ("Éléments", &["Éléments"]),
+        (
+            "%C3%89quipe/Notes%2520finales",
+            &["Équipe", "Notes%20finales"],
+        ),
+    ];
+    for &(url_path, segments) in cases {
+        for file_stem in ["1", "1.partial"] {
+            assert_get_message_body(url_path, segments, file_stem);
+        }
+    }
+}
+
+fn assert_get_message_body(url_path: &str, segments: &[&str], file_stem: &str) {
+    let (_temp_dir, config) = seed_mailbox_message(url_path, segments, file_stem);
+    let output = cli()
+        .arg("--mail-directory")
+        .arg(&config.mail_directory)
+        .args([
+            "--mail-version",
+            &config.mail_version,
+            "get-message",
+            "--message-id",
+            "1",
+        ])
+        .env_remove("APPLE_MAIL_ACCOUNT")
+        .output()
+        .expect("run get-message");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON output");
+    assert_eq!(
+        value["outcome"], "success",
+        "{url_path} {file_stem}: {value}"
+    );
+    let body = value["message"]["body"].as_str().expect("message body");
+    assert_eq!(
+        body.trim(),
+        "Synthetic mailbox body.",
+        "{url_path} {file_stem}"
+    );
+}
+
+fn seed_mailbox_message(
+    url_path: &str,
+    segments: &[&str],
+    file_stem: &str,
+) -> (TempDir, MailConfig) {
+    let (temp_dir, config) = make_test_config();
+    make_test_db(&config.envelope_db_path())
+        .execute(
+            "UPDATE mailboxes SET url = ?1 WHERE ROWID = 1",
+            [format!("imap://account-a/{url_path}")],
+        )
+        .expect("set mailbox URL");
+    seed_emlx_in_nested_mailbox(
+        &config,
+        "account-a",
+        segments,
+        file_stem,
+        concat!(
+            "From: alice@example.com\nMessage-ID: <msg1@mail>\n",
+            "Content-Type: text/plain; charset=utf-8\n\nSynthetic mailbox body.\n",
+        ),
+    );
+    (temp_dir, config)
 }
 
 #[test]

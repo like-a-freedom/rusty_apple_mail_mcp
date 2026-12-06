@@ -410,7 +410,13 @@ fn parse_mailbox_url(mailbox_url: &str) -> Option<(&str, Vec<String>)> {
     let account_id = &rest[..slash];
     let path_part = &rest[slash + 1..];
 
-    let segments = path_part.split('/').map(percent_decode).collect::<Vec<_>>();
+    let segments = path_part
+        .split('/')
+        .map(|segment| {
+            // A decoded segment must stay within one filesystem component.
+            percent_decode(segment).filter(|decoded| !decoded.contains(['/', '\0']))
+        })
+        .collect::<Option<_>>()?;
     Some((account_id, segments))
 }
 
@@ -437,31 +443,33 @@ fn candidate_mailbox_directories(base_path: &Path, mailbox_url: &str) -> Vec<Pat
 
 fn build_mailbox_path(mut mailbox_dir: PathBuf, segments: &[String]) -> PathBuf {
     for segment in segments {
-        mailbox_dir = mailbox_dir.join(format!("{}.mbox", percent_decode(segment)));
+        mailbox_dir.push(format!("{segment}.mbox"));
     }
     mailbox_dir
 }
 
-fn percent_decode(segment: &str) -> String {
+fn percent_decode(segment: &str) -> Option<String> {
     let bytes = segment.as_bytes();
-    let mut decoded = String::with_capacity(segment.len());
+    let mut decoded = Vec::with_capacity(bytes.len());
     let mut index = 0;
 
     while index < bytes.len() {
         if bytes[index] == b'%'
-            && index + 2 < bytes.len()
-            && let Ok(value) = u8::from_str_radix(&segment[index + 1..index + 3], 16)
+            && let Some(pair) = segment.get(index + 1..index + 3)
+            && pair.bytes().all(|byte| byte.is_ascii_hexdigit())
+            && let Ok(value) = u8::from_str_radix(pair, 16)
         {
-            decoded.push(value as char);
+            decoded.push(value);
             index += 3;
             continue;
         }
 
-        decoded.push(bytes[index] as char);
+        decoded.push(bytes[index]);
         index += 1;
     }
 
-    decoded
+    // Invalid UTF-8 cannot identify a mailbox name without changing its bytes.
+    String::from_utf8(decoded).ok()
 }
 
 fn file_name_candidates(candidate_id: &str) -> [String; 2] {
@@ -1125,11 +1133,15 @@ mod tests {
 
     #[test]
     fn percent_decode_decodes_url_encoded_segments() {
-        assert_eq!(percent_decode("Inbox"), "Inbox");
-        assert_eq!(percent_decode("Internal%20services"), "Internal services");
-        assert_eq!(percent_decode("Test%20Folder%20Name"), "Test Folder Name");
-        assert_eq!(percent_decode("%48%65%6C%6C%6F"), "Hello");
-        assert_eq!(percent_decode("partial%"), "partial%");
+        for (encoded, decoded) in [
+            ("Inbox", "Inbox"),
+            ("Internal%20services", "Internal services"),
+            ("Test%20Folder%20Name", "Test Folder Name"),
+            ("%48%65%6C%6C%6F", "Hello"),
+            ("partial%", "partial%"),
+        ] {
+            assert_eq!(percent_decode(encoded).as_deref(), Some(decoded));
+        }
     }
 
     #[test]
@@ -1269,17 +1281,29 @@ mod tests {
 
     #[test]
     fn percent_decode_handles_mixed_encoding() {
-        assert_eq!(percent_decode("Hello%20World"), "Hello World");
-        assert_eq!(percent_decode("%48%65%6C%6C%6F"), "Hello");
-        assert_eq!(percent_decode("Test%2B"), "Test+");
-        assert_eq!(percent_decode("100%25"), "100%");
+        for (encoded, decoded) in [
+            ("Hello%20World", "Hello World"),
+            ("Test%2B", "Test+"),
+            ("100%25", "100%"),
+            ("Él%C3%A9ments", "Éléments"),
+            ("E%CC%81le\u{301}ments", "E\u{301}le\u{301}ments"),
+        ] {
+            assert_eq!(percent_decode(encoded).as_deref(), Some(decoded));
+        }
     }
 
     #[test]
-    fn percent_decode_handles_invalid_utf8() {
-        assert_eq!(percent_decode("%GG"), "%GG");
-        assert_eq!(percent_decode("%2"), "%2");
-        assert_eq!(percent_decode("%"), "%");
+    fn percent_decode_when_escape_is_malformed_then_preserves_input() {
+        for segment in ["%GG", "%2", "%", "%+1", "%2é"] {
+            assert_eq!(percent_decode(segment).as_deref(), Some(segment));
+        }
+    }
+
+    #[test]
+    fn parse_mailbox_url_when_decoded_segment_is_invalid_then_returns_none() {
+        for segment in ["%FF", "%C3", "one%2Ftwo", "one%00two"] {
+            assert!(parse_mailbox_url(&format!("imap://account-a/{segment}")).is_none());
+        }
     }
 
     #[test]
