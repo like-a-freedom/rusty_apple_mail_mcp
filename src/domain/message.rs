@@ -6,6 +6,7 @@ use serde::Serialize;
 
 use crate::db::MessageRow;
 use crate::domain::attachment::AttachmentMeta;
+use crate::domain::percent_decode_lossy;
 
 /// Convert database integer timestamp to ISO 8601 string.
 ///
@@ -42,47 +43,7 @@ pub fn extract_mailbox_name(url: &str) -> String {
         .next()
         .unwrap_or(url)
         .trim_end_matches(".mbox");
-    percent_decode(raw)
-}
-
-/// Minimal percent-decoder for URL path segments.
-///
-/// Decodes `%XX` sequences (case-insensitive hex) and `+` to space.
-fn percent_decode(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut result = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'%' if i + 2 < bytes.len() => {
-                let hi = hex_digit(bytes[i + 1]);
-                let lo = hex_digit(bytes[i + 2]);
-                if let (Some(h), Some(l)) = (hi, lo) {
-                    result.push(h * 16 + l);
-                    i += 3;
-                    continue;
-                }
-                result.push(bytes[i]);
-            }
-            b'+' => {
-                result.push(b' ');
-            }
-            byte => {
-                result.push(byte);
-            }
-        }
-        i += 1;
-    }
-    String::from_utf8_lossy_owned(result)
-}
-
-fn hex_digit(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
+    percent_decode_lossy(raw)
 }
 
 /// Compact message representation for search result lists.
@@ -504,10 +465,18 @@ mod tests {
     }
 
     #[test]
-    fn extract_mailbox_name_plus_to_space() {
+    fn extract_mailbox_name_when_literal_plus_then_preserves_plus() {
         assert_eq!(
             extract_mailbox_name("imap://account-id/Drafts+Folder"),
-            "Drafts Folder"
+            "Drafts+Folder"
+        );
+    }
+
+    #[test]
+    fn extract_mailbox_name_when_percent_encoded_unicode_then_decodes_utf8() {
+        assert_eq!(
+            extract_mailbox_name("imap://account-id/%C3%89l%C3%A9ments%20envoy%C3%A9s"),
+            "Éléments envoyés"
         );
     }
 
@@ -530,26 +499,5 @@ mod tests {
     #[test]
     fn extract_mailbox_name_no_path() {
         assert_eq!(extract_mailbox_name("imap://account-id"), "account-id");
-    }
-
-    #[test]
-    fn percent_decode_leaves_malformed_percent_as_literal() {
-        // %2g — 'g' is not a valid hex digit, so %2g is left as literal bytes
-        assert_eq!(percent_decode("foo%2gbar"), "foo%2gbar");
-    }
-
-    #[test]
-    fn percent_decode_leaves_invalid_hex_as_literal() {
-        assert_eq!(percent_decode("foo%ZZbar"), "foo%ZZbar");
-    }
-
-    #[test]
-    fn percent_decode_handles_double_percent() {
-        assert_eq!(percent_decode("foo%%20bar"), "foo% bar");
-    }
-
-    #[test]
-    fn percent_decode_empty_string() {
-        assert_eq!(percent_decode(""), "");
     }
 }

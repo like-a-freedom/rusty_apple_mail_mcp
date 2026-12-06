@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use rusqlite::Connection;
 
+use crate::domain::MailboxUrl;
 use crate::error::MailMcpError;
 
 use super::mailboxes::{count_messages_in_mailbox, list_mailboxes};
@@ -56,20 +57,12 @@ pub fn list_accounts(conn: &Connection) -> Result<Vec<AccountRow>, MailMcpError>
 /// Derive an account identifier from a mailbox URL, for example `ews://account-id`.
 #[must_use]
 pub fn mailbox_account_id(mailbox_url: &str) -> Option<String> {
-    let scheme_end = mailbox_url.find("://")?;
-    let rest = &mailbox_url[scheme_end + 3..];
-    let slash = rest.find('/')?;
-    Some(format!(
-        "{}://{}",
-        &mailbox_url[..scheme_end],
-        &rest[..slash]
-    ))
+    let (scheme, account_host) = MailboxUrl::parse_account_prefix(mailbox_url)?;
+    Some(format!("{scheme}://{account_host}"))
 }
 
 fn mailbox_scheme(mailbox_url: &str) -> Option<String> {
-    mailbox_url
-        .find("://")
-        .map(|index| mailbox_url[..index].to_string())
+    MailboxUrl::parse_account_prefix(mailbox_url).map(|(scheme, _)| scheme.to_string())
 }
 
 #[cfg(test)]

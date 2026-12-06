@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 
 use walkdir::WalkDir;
 
+use crate::domain::{MailboxSegment, MailboxUrl};
 use crate::mail::cache::{CacheKey, CacheRegistry, MailboxIndex};
 
 /// Locate `.emlx` files on the filesystem with an injected cache.
@@ -403,29 +404,12 @@ fn try_direct_path(mailbox_dirs: &[PathBuf], candidate_ids: &[String]) -> Option
         .find_map(|mailbox_dir| find_candidate_in_mailbox_dir(mailbox_dir, candidate_ids))
 }
 
-fn parse_mailbox_url(mailbox_url: &str) -> Option<(&str, Vec<String>)> {
-    let scheme_end = mailbox_url.find("://")?;
-    let rest = &mailbox_url[scheme_end + 3..];
-    let slash = rest.find('/')?;
-    let account_id = &rest[..slash];
-    let path_part = &rest[slash + 1..];
-
-    let segments = path_part
-        .split('/')
-        .map(|segment| {
-            // A decoded segment must stay within one filesystem component.
-            percent_decode(segment).filter(|decoded| !decoded.contains(['/', '\0']))
-        })
-        .collect::<Option<_>>()?;
-    Some((account_id, segments))
-}
-
 fn candidate_mailbox_directories(base_path: &Path, mailbox_url: &str) -> Vec<PathBuf> {
-    let Some((account_id, segments)) = parse_mailbox_url(mailbox_url) else {
+    let Some(parsed) = MailboxUrl::parse(mailbox_url) else {
         return Vec::new();
     };
 
-    let mut roots = vec![base_path.join(account_id)];
+    let mut roots = vec![base_path.join(parsed.account_host())];
     if let Ok(entries) = fs::read_dir(base_path) {
         for entry in entries.filter_map(Result::ok) {
             let path = entry.path();
@@ -437,39 +421,15 @@ fn candidate_mailbox_directories(base_path: &Path, mailbox_url: &str) -> Vec<Pat
 
     roots
         .into_iter()
-        .map(|root| build_mailbox_path(root, &segments))
+        .map(|root| build_mailbox_path(root, parsed.segments()))
         .collect()
 }
 
-fn build_mailbox_path(mut mailbox_dir: PathBuf, segments: &[String]) -> PathBuf {
+fn build_mailbox_path(mut mailbox_dir: PathBuf, segments: &[MailboxSegment]) -> PathBuf {
     for segment in segments {
-        mailbox_dir.push(format!("{segment}.mbox"));
+        mailbox_dir.push(segment.mbox_dir_name());
     }
     mailbox_dir
-}
-
-fn percent_decode(segment: &str) -> Option<String> {
-    let bytes = segment.as_bytes();
-    let mut decoded = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-
-    while index < bytes.len() {
-        if bytes[index] == b'%'
-            && let Some(pair) = segment.get(index + 1..index + 3)
-            && pair.bytes().all(|byte| byte.is_ascii_hexdigit())
-            && let Ok(value) = u8::from_str_radix(pair, 16)
-        {
-            decoded.push(value);
-            index += 3;
-            continue;
-        }
-
-        decoded.push(bytes[index]);
-        index += 1;
-    }
-
-    // Invalid UTF-8 cannot identify a mailbox name without changing its bytes.
-    String::from_utf8(decoded).ok()
 }
 
 fn file_name_candidates(candidate_id: &str) -> [String; 2] {
@@ -1132,19 +1092,6 @@ mod tests {
     }
 
     #[test]
-    fn percent_decode_decodes_url_encoded_segments() {
-        for (encoded, decoded) in [
-            ("Inbox", "Inbox"),
-            ("Internal%20services", "Internal services"),
-            ("Test%20Folder%20Name", "Test Folder Name"),
-            ("%48%65%6C%6C%6F", "Hello"),
-            ("partial%", "partial%"),
-        ] {
-            assert_eq!(percent_decode(encoded).as_deref(), Some(decoded));
-        }
-    }
-
-    #[test]
     fn file_name_candidates_includes_partial_emlx() {
         let candidates = file_name_candidates("42");
         assert_eq!(candidates[0], "42.emlx");
@@ -1277,33 +1224,6 @@ mod tests {
         let locator = EmlxLocator::new(&registry);
         let result = locator.lookup_mailbox_header_cached(temp_dir.path(), "<test@example.com>");
         assert!(result.is_none());
-    }
-
-    #[test]
-    fn percent_decode_handles_mixed_encoding() {
-        for (encoded, decoded) in [
-            ("Hello%20World", "Hello World"),
-            ("Test%2B", "Test+"),
-            ("100%25", "100%"),
-            ("Él%C3%A9ments", "Éléments"),
-            ("E%CC%81le\u{301}ments", "E\u{301}le\u{301}ments"),
-        ] {
-            assert_eq!(percent_decode(encoded).as_deref(), Some(decoded));
-        }
-    }
-
-    #[test]
-    fn percent_decode_when_escape_is_malformed_then_preserves_input() {
-        for segment in ["%GG", "%2", "%", "%+1", "%2é"] {
-            assert_eq!(percent_decode(segment).as_deref(), Some(segment));
-        }
-    }
-
-    #[test]
-    fn parse_mailbox_url_when_decoded_segment_is_invalid_then_returns_none() {
-        for segment in ["%FF", "%C3", "one%2Ftwo", "one%00two"] {
-            assert!(parse_mailbox_url(&format!("imap://account-a/{segment}")).is_none());
-        }
     }
 
     #[test]
