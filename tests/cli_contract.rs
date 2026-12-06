@@ -110,16 +110,30 @@ fn seed_mailbox_message(
     segments: &[&str],
     file_stem: &str,
 ) -> (TempDir, MailConfig) {
+    seed_mailbox_message_for_url(
+        &format!("imap://account-a/{url_path}"),
+        "account-a",
+        segments,
+        file_stem,
+    )
+}
+
+fn seed_mailbox_message_for_url(
+    mailbox_url: &str,
+    account_dir: &str,
+    segments: &[&str],
+    file_stem: &str,
+) -> (TempDir, MailConfig) {
     let (temp_dir, config) = make_test_config();
     make_test_db(&config.envelope_db_path())
         .execute(
             "UPDATE mailboxes SET url = ?1 WHERE ROWID = 1",
-            [format!("imap://account-a/{url_path}")],
+            [mailbox_url],
         )
         .expect("set mailbox URL");
     seed_emlx_in_nested_mailbox(
         &config,
-        "account-a",
+        account_dir,
         segments,
         file_stem,
         concat!(
@@ -128,6 +142,78 @@ fn seed_mailbox_message(
         ),
     );
     (temp_dir, config)
+}
+
+#[test]
+fn get_message_when_ews_mailbox_url_contains_unicode_then_returns_body() {
+    let (_temp_dir, config) = seed_mailbox_message_for_url(
+        "ews://account-b/%C3%89l%C3%A9ments%20envoy%C3%A9s",
+        "account-b",
+        &["Éléments envoyés"],
+        "1.partial",
+    );
+    let output = cli()
+        .arg("--mail-directory")
+        .arg(&config.mail_directory)
+        .args([
+            "--mail-version",
+            &config.mail_version,
+            "get-message",
+            "--message-id",
+            "1",
+        ])
+        .env_remove("APPLE_MAIL_ACCOUNT")
+        .output()
+        .expect("run get-message");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON output");
+    assert_eq!(value["outcome"], "success", "{value}");
+    assert_eq!(
+        value["message"]["body"].as_str().map(str::trim),
+        Some("Synthetic mailbox body.")
+    );
+}
+
+#[test]
+fn get_message_when_mailbox_url_is_invalid_then_returns_partial_outcome() {
+    for invalid_url in [
+        "imap://account-a/%FF",
+        "imap://account-a/one%2Ftwo",
+        "imap://account-a/one%00two",
+    ] {
+        let (_temp_dir, config) = make_test_config();
+        make_test_db(&config.envelope_db_path())
+            .execute(
+                "UPDATE mailboxes SET url = ?1 WHERE ROWID = 1",
+                [invalid_url],
+            )
+            .expect("set invalid mailbox URL");
+        let output = cli()
+            .arg("--mail-directory")
+            .arg(&config.mail_directory)
+            .args([
+                "--mail-version",
+                &config.mail_version,
+                "get-message",
+                "--message-id",
+                "1",
+            ])
+            .env_remove("APPLE_MAIL_ACCOUNT")
+            .output()
+            .expect("run get-message");
+        assert!(
+            output.status.success(),
+            "{invalid_url}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON output");
+        assert_eq!(value["outcome"], "partial", "{invalid_url}: {value}");
+        assert!(value["message"]["body"].is_null(), "{invalid_url}: {value}");
+    }
 }
 
 #[test]
