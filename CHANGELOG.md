@@ -2,6 +2,23 @@
 
 All notable changes to this project are documented in this file.
 
+## [1.16.0] - 2026-12-06
+
+### Security
+- Eliminated cross-account existence and identifier oracles when `--scope-account` / `APPLE_MAIL_ACCOUNT` is active (#7):
+  - `get_message` and `get_attachment_content` now return the exact same `MessageNotFound` error, `error_kind`, MCP error code, and CLI exit code (`3`) for out-of-scope and nonexistent message IDs before touching recipients, disk, or cache.
+  - `search_messages` now filters account metadata to authorized accounts *before* resolving account selectors, so out-of-scope account filters never disclose canonical account IDs or cause cross-scope ambiguity.
+  - Search predicates in the SQLite and fake repositories now apply `allowed_accounts` independently and fail closed on an empty allowlist.
+
+### Fixed
+- Fixed Unicode mailbox path decoding in `get_message` / `.emlx` lookup (#8, #9): mailbox URL segments are now percent-decoded once as valid UTF-8, preserving NFC/NFD accented folder names and literal `%` sequences, rejecting invalid UTF-8 / `/` / `\0`, and preventing panics on malformed escapes such as `%2é`.
+- Fixed `extract_mailbox_name` converting literal `+` characters to spaces by unifying RFC 3986 percent-decoding and mailbox URL parsing into a shared `MailboxUrl` / `MailboxSegment` domain value object.
+
+### Changed
+- Tightened MCP `instructions`, tool descriptions, `mailbox` schema documentation, and CLI `--help` to follow progressive disclosure and stay aligned with current flags and schemas.
+
+[1.16.0]: https://github.com/like-a-freedom/rusty_apple_mail_mcp/compare/v1.15.0...v1.16.0
+
 ## [1.15.0] - 2026-12-05
 
 ### Added
