@@ -122,17 +122,11 @@ startxref
 %%EOF";
 
         let result = pdf_to_text(pdf.to_vec().as_slice());
-        // May return NoTextLayer or empty text depending on lopdf behavior
-        assert!(
-            matches!(&result, Ok(text) if text.is_empty())
-                || matches!(
-                    result,
-                    Err(ExtractionError::NoTextLayer)
-                        | Err(ExtractionError::Other(_))
-                        | Err(ExtractionError::EmptyDocument)
-                ),
-            "expected empty/error for PDF without text, got: {:?}",
-            result
+        std::assert_matches!(
+            result,
+            Err(ExtractionError::NoTextLayer
+                | ExtractionError::EmptyDocument
+                | ExtractionError::Other(_))
         );
     }
 
@@ -200,17 +194,11 @@ startxref
 100
 %%EOF";
         let result = pdf_to_text(pdf);
-        // May fail due to invalid xref or succeed with no text
-        assert!(
-            matches!(&result, Ok(text) if text.is_empty())
-                || matches!(
-                    result,
-                    Err(ExtractionError::Other(_))
-                        | Err(ExtractionError::NoTextLayer)
-                        | Err(ExtractionError::EmptyDocument)
-                ),
-            "expected empty text or PDF error, got: {:?}",
-            result
+        std::assert_matches!(
+            result,
+            Err(ExtractionError::NoTextLayer
+                | ExtractionError::EmptyDocument
+                | ExtractionError::Other(_))
         );
     }
 
@@ -255,16 +243,11 @@ startxref
 445
 %%EOF";
         let result = pdf_to_text(pdf);
-        assert!(
-            matches!(&result, Ok(text) if text.is_empty())
-                || matches!(
-                    result,
-                    Err(ExtractionError::NoTextLayer)
-                        | Err(ExtractionError::EmptyDocument)
-                        | Err(ExtractionError::Other(_))
-                ),
-            "expected empty text or PDF error from multi-page PDF, got: {:?}",
-            result
+        std::assert_matches!(
+            result,
+            Err(ExtractionError::NoTextLayer
+                | ExtractionError::EmptyDocument
+                | ExtractionError::Other(_))
         );
     }
 }

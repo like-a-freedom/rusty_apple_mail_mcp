@@ -251,7 +251,9 @@ mod tests {
             )
             .expect("insert wal-backed row");
 
-        let wal_path = std::path::PathBuf::from(format!("{}-wal", db_path.to_string_lossy()));
+        let mut wal = db_path.as_os_str().to_owned();
+        wal.push("-wal");
+        let wal_path = std::path::PathBuf::from(wal);
         assert!(
             wal_path.exists(),
             "expected WAL file at {}",

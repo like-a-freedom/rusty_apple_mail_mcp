@@ -453,11 +453,9 @@ pub fn search_page_by_criterion(
     let predicate = build_search_predicate(&tx, subject, filters)?;
     let total = count_rows(&tx, &predicate)?;
     #[cfg(test)]
-    COUNT_CHECKPOINT.with(|checkpoint| {
-        if let Some(callback) = checkpoint.borrow_mut().take() {
-            callback();
-        }
-    });
+    if let Some(callback) = COUNT_CHECKPOINT.take() {
+        callback();
+    }
     let rows = select_page(&tx, predicate, filters)?;
     tx.commit()?;
 
@@ -1470,23 +1468,21 @@ mod tests {
             ..Default::default()
         };
 
-        COUNT_CHECKPOINT.with(|checkpoint| {
-            *checkpoint.borrow_mut() = Some(Box::new(move || {
+        COUNT_CHECKPOINT.set(Some(Box::new(move || {
         // A writer commits a fourth row after the reader's first statement.
         writer
-            .execute_batch(
-                r#"
+        .execute_batch(
+            r#"
                 INSERT INTO subjects (ROWID, subject) VALUES (4, 'Snapshot Marker');
                 INSERT INTO message_global_data (ROWID, message_id, message_id_header)
                     VALUES (4, 4, '<d@mail>');
                 INSERT INTO messages (ROWID, subject, sender, mailbox, date_sent, date_received, message_id, global_message_id)
                     VALUES (4, 4, NULL, 1, 0, 0, '<d@mail>', 4);
                 "#,
-            )
-            .expect("writer commit");
+        )
+        .expect("writer commit");
 
-            }));
-        });
+        })));
         let (rows, before) =
             search_page_by_criterion(&mut reader, Some(&subject), &filters, true).unwrap();
 
@@ -1497,8 +1493,11 @@ mod tests {
             "the Page must describe the same snapshot as the count"
         );
 
-        let after = count_messages_by_criterion(&reader, Some(&subject), &filters).unwrap();
-        assert_eq!(after, 4, "the next call observes the committed row");
+        let (next_page, after) =
+            search_page_by_criterion(&mut reader, Some(&subject), &filters, true).unwrap();
+        assert_eq!(after, Some(4), "the next call observes the committed row");
+        assert_eq!(next_page.len(), 4);
+        assert_eq!(next_page[0].rowid, 4);
     }
 
     #[test]

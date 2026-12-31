@@ -554,9 +554,7 @@ mod tests {
     fn shared_budget_releases_workers_and_expires_old_calls() {
         let limits = CallLimits::default();
         let now = Instant::now();
-        let busy: Vec<_> = (0..MAX_WORKERS)
-            .map(|_| limits.acquire(now).unwrap())
-            .collect();
+        let busy: [_; MAX_WORKERS] = std::array::from_fn(|_| limits.acquire(now).unwrap());
         assert!(limits.acquire(now).is_err());
         drop(busy);
         for _ in MAX_WORKERS..MAX_CALLS_PER_SECOND {

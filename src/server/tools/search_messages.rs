@@ -1504,7 +1504,7 @@ mod tests {
             .await
             .expect_err("the default repository cannot match literally");
 
-        assert!(matches!(err, MailMcpError::Validation(_)));
+        ::std::assert_matches!(err, MailMcpError::Validation(_));
         assert!(
             err.to_string().contains("literal subject match"),
             "the refusal must name the unsupported mode: {err}"

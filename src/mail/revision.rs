@@ -35,7 +35,7 @@ pub(crate) fn file_source_revision(
 /// This is a change detector, never an authorization token.
 pub(crate) fn payload_revision(content: &[u8], source: &str) -> String {
     use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut hasher = std::hash::DefaultHasher::new();
     content.hash(&mut hasher);
     format!("{source}:{:016x}", hasher.finish())
 }

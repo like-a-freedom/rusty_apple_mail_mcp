@@ -270,7 +270,7 @@ mod tests {
             let _guard = repo.conn().lock().unwrap();
             panic!("test poison");
         }));
-        assert!(matches!(repo.get_message(1), Err(MailMcpError::Config(_))));
+        ::std::assert_matches!(repo.get_message(1), Err(MailMcpError::Config(_)));
     }
 
     #[test]
