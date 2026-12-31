@@ -75,12 +75,15 @@ pub(crate) fn read_attachment(
     let (parsed, source) =
         read_revision(&path, Payloads::Only(index)).map_err(classify_parse_error)?;
     let id = format!("{message_id}:{index}");
-    let raw = parsed.attachments.into_iter().nth(index).ok_or_else(|| {
-        MailMcpError::AttachmentNotFound {
-            id: id.to_owned(),
-            message_id: message_id.to_string(),
-        }
-    })?;
+    let raw =
+        parsed
+            .attachments
+            .into_iter()
+            .next()
+            .ok_or_else(|| MailMcpError::AttachmentNotFound {
+                id: id.to_owned(),
+                message_id: message_id.to_string(),
+            })?;
     extract_attachment(id, raw, &source)
 }
 
@@ -98,9 +101,13 @@ fn extract_attachment(
     raw: RawAttachment,
     source: &str,
 ) -> Result<(AttachmentContent, String), MailMcpError> {
-    let bytes=raw.content.ok_or_else(||MailMcpError::Validation(
-        "Attachment content is unavailable in the parsed message. Check the original file in Apple Mail.".into()
-    ))?;
+    let Some(bytes) = raw.content else {
+        return Err(MailMcpError::Validation(
+            "Attachment content is unavailable in the parsed message. \
+             Check the original file in Apple Mail."
+                .into(),
+        ));
+    };
     let meta = AttachmentMeta {
         id,
         filename: raw.filename.unwrap_or_else(|| "unnamed".into()),

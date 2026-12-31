@@ -200,6 +200,11 @@ impl<'a> EmlxLocator<'a> {
             .chain(direct)
             .chain(indexed)
         {
+            if let Some(full) = complete_sibling(&path)
+                && request.accepts(dir, &full)?
+            {
+                return Ok(Some(full));
+            }
             if request.accepts(dir, &path)? {
                 return Ok(Some(path));
             }
@@ -211,47 +216,33 @@ impl<'a> EmlxLocator<'a> {
     }
 
     fn scan_mailbox(&self, dir: &Path, request: &Lookup<'_>) -> std::io::Result<Option<PathBuf>> {
-        let candidate = match request.header {
-            Some(header) => self.lookup_mailbox_header(dir, header),
-            None => self.refresh_stem(dir, &request.ids[0]),
+        let mut index = build_mailbox_index(dir)?;
+        let stem = &request.ids[0];
+        let result = if let Some(header) = request.header {
+            let status = ensure_mailbox_headers(&mut index);
+            if let Some(path) = index.by_header.get(&header_key(header)) {
+                request.accepts(dir, path)?.then(|| path.to_owned())
+            } else {
+                status?;
+                index
+                    .by_stem
+                    .get(stem)
+                    .filter(|path| {
+                        index.headers_loaded
+                            && is_mailbox_message(dir, path)
+                            && matches!(extract_message_id_header_uncached(path), Ok(None))
+                    })
+                    .cloned()
+            }
+        } else {
+            index
+                .by_stem
+                .get(stem)
+                .filter(|path| is_mailbox_message(dir, path))
+                .cloned()
         };
-        if let Some(path) = candidate
-            && request.accepts(dir, &path)?
-        {
-            return Ok(Some(path));
-        }
-        // Preserve the exact-row fallback for Mail exports that omit the
-        // header, but only after a fresh scan for a positive identity match.
-        if request.header.is_some()
-            && let Some(row) = self.registry.lookup_mailbox_by_stem(dir, &request.ids[0])
-            && is_mailbox_message(dir, &row)
-            && matches!(extract_message_id_header_uncached(&row), Ok(None))
-        {
-            return Ok(Some(row));
-        }
-        Ok(None)
-    }
-
-    fn refresh_stem(&self, dir: &Path, stem: &str) -> Option<PathBuf> {
-        let index = build_mailbox_index(dir)?;
-        let matched = index.by_stem.get(stem).cloned();
         self.registry.insert_mailbox_index(dir.to_owned(), index);
-        matched
-    }
-
-    // Called only after cached and direct candidates failed validation. Mail can
-    // add files or reuse existing names without changing the mailbox root mtime.
-    fn lookup_mailbox_header(
-        &self,
-        mailbox_dir: &Path,
-        message_id_header: &str,
-    ) -> Option<PathBuf> {
-        let mut index = build_mailbox_index(mailbox_dir)?;
-        ensure_mailbox_headers(&mut index);
-        let matched = index.by_header.get(&header_key(message_id_header)).cloned();
-        self.registry
-            .insert_mailbox_index(mailbox_dir.to_owned(), index);
-        matched
+        Ok(result)
     }
 
     fn lookup_mailbox_header_cached(
@@ -501,17 +492,18 @@ fn hashed_data_bucket_segments(candidate_id: &str) -> Option<Vec<String>> {
     )
 }
 
-fn build_mailbox_index(mailbox_dir: &Path) -> Option<MailboxIndex> {
-    if !mailbox_dir.exists() {
-        return None;
-    }
+fn complete_sibling(path: &Path) -> Option<PathBuf> {
+    let stem = path.file_name()?.to_str()?.strip_suffix(".partial.emlx")?;
+    Some(path.with_file_name(format!("{stem}.emlx")))
+}
+
+fn build_mailbox_index(mailbox_dir: &Path) -> std::io::Result<MailboxIndex> {
     let mut index = MailboxIndex::default();
     for entry in WalkDir::new(mailbox_dir)
-        .max_depth(8)
         .into_iter()
         .filter_entry(|entry| entry.depth() == 0 || is_storage_directory(entry.path()))
-        .filter_map(Result::ok)
     {
+        let entry = entry.map_err(std::io::Error::from)?;
         if !entry.file_type().is_file()
             || entry
                 .path()
@@ -521,42 +513,58 @@ fn build_mailbox_index(mailbox_dir: &Path) -> Option<MailboxIndex> {
         {
             continue;
         }
-        let Some(file_name) = entry.file_name().to_str() else {
-            continue;
-        };
-        let path = Path::new(file_name);
-        let is_emlx = path
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("emlx"));
-        if !is_emlx {
-            continue;
+        if entry.path().extension().is_some_and(|ext| ext == "emlx") {
+            index.header_candidates.push(entry.into_path());
         }
-        let path = entry.path().to_path_buf();
-        let stem = file_name
-            .trim_end_matches(".partial.emlx")
-            .trim_end_matches(".emlx");
-        index
-            .by_stem
-            .entry(stem.to_string())
-            .or_insert(path.clone());
-        index.header_candidates.push(path);
     }
-    Some(index)
+    // A download can leave both variants on disk in either directory order.
+    index
+        .header_candidates
+        .sort_unstable_by_key(|path| is_partial(path));
+    for path in &index.header_candidates {
+        if let Some(stem) = super::parser::emlx_message_storage_id(path) {
+            index
+                .by_stem
+                .entry(stem.to_owned())
+                .or_insert_with(|| path.to_owned());
+        }
+    }
+    Ok(index)
 }
 
-fn ensure_mailbox_headers(index: &mut MailboxIndex) {
-    if index.headers_loaded {
-        return;
-    }
+fn is_partial(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| name.as_encoded_bytes().ends_with(b".partial.emlx"))
+}
+
+fn ensure_mailbox_headers(index: &mut MailboxIndex) -> std::io::Result<()> {
+    let mut failure = None;
+    index.headers_loaded = true;
     for path in &index.header_candidates {
-        if let Ok(Some(header)) = extract_message_id_header_uncached(path) {
-            index
-                .by_header
-                .entry(header_key(&header))
-                .or_insert_with(|| path.clone());
+        match extract_message_id_header_uncached(path) {
+            Ok(Some(header)) => {
+                index
+                    .by_header
+                    .entry(header_key(&header))
+                    .or_insert_with(|| path.to_owned());
+            }
+            Ok(None) => {}
+            Err(error) => {
+                // Incomplete enumeration cannot establish that an exact-row
+                // headerless fallback is the only possible match.
+                index.headers_loaded = false;
+                if !matches!(
+                    error.kind(),
+                    std::io::ErrorKind::InvalidData
+                        | std::io::ErrorKind::UnexpectedEof
+                        | std::io::ErrorKind::NotFound
+                ) {
+                    failure.get_or_insert(error);
+                }
+            }
         }
     }
-    index.headers_loaded = true;
+    failure.map_or(Ok(()), Err)
 }
 
 // A headerless message is usable by row ID only after reading the entire header block.
@@ -1225,7 +1233,18 @@ mod tests {
         );
 
         assert_eq!(
-            locator.lookup_mailbox_header(&mailbox_dir, "<lazy-cache@example.com>"),
+            locator
+                .scan_mailbox(
+                    &mailbox_dir,
+                    &Lookup::new(
+                        temp_dir.path().to_owned(),
+                        "imap://test/Inbox",
+                        1,
+                        &[],
+                        Some("<lazy-cache@example.com>")
+                    )
+                )
+                .expect("scan"),
             Some(emlx_path.clone())
         );
 
@@ -1438,8 +1457,7 @@ mod tests {
     fn build_mailbox_index_handles_empty_directory() {
         let temp_dir = tempfile::tempdir().unwrap();
         let index = build_mailbox_index(temp_dir.path());
-        assert!(index.is_some());
-        let index = index.unwrap();
+        let index = index.expect("read empty mailbox");
         assert!(index.by_header.is_empty());
         assert!(index.by_stem.is_empty());
         assert!(!index.headers_loaded);
@@ -1468,5 +1486,53 @@ mod tests {
             hashed_data_bucket_segments("12345"),
             Some(vec!["2".to_string(), "1".to_string()])
         );
+    }
+    #[test]
+    fn incomplete_scan_never_returns_an_unverified_body() {
+        let home = TempDir::new().expect("home");
+        let dir = home.path().join("V10/a/INBOX.mbox/Messages");
+        fs::create_dir_all(&dir).expect("mailbox");
+        let registry = test_registry();
+        let locator = EmlxLocator::new(&registry);
+        fs::write(dir.join("1.emlx"), "1\n\n").expect("headerless");
+        fs::write(dir.join("7.emlx"), "24\nMessage-ID: <one@mail>").expect("truncated");
+        assert!(
+            locator
+                .locate_emlx_with_hints(
+                    home.path(),
+                    "V10",
+                    "imap://a/INBOX",
+                    1,
+                    &[],
+                    Some("one@mail")
+                )
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn full_file_supersedes_cached_partial_after_sync() {
+        let home = TempDir::new().expect("home");
+        let dir = home.path().join("V10/a/INBOX.mbox/Messages");
+        fs::create_dir_all(&dir).expect("mailbox");
+        let registry = test_registry();
+        let locator = EmlxLocator::new(&registry);
+        let lookup = || {
+            locator.locate_emlx_with_hints(
+                home.path(),
+                "V10",
+                "imap://a/INBOX",
+                1,
+                &[],
+                Some("one@mail"),
+            )
+        };
+        let partial = dir.join("7.partial.emlx");
+        let full = dir.join("7.emlx");
+        let content = "24\nMessage-ID: <one@mail>\n\n";
+        fs::write(&partial, content).expect("partial");
+        assert_eq!(lookup(), Some(partial));
+        fs::write(&full, content).expect("sync");
+        assert_eq!(lookup(), Some(full));
     }
 }

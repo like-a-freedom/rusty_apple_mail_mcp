@@ -102,10 +102,10 @@ pub struct GetMessageArgs {
     #[arg(long, required = true)]
     pub message_id: String,
     /// Include message body (default: true)
-    #[arg(long, default_value = "true")]
+    #[arg(long, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true", default_value_t = true)]
     pub include_body: bool,
     /// Include attachment list (default: true)
-    #[arg(long, default_value = "true")]
+    #[arg(long, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true", default_value_t = true)]
     pub include_attachments_summary: bool,
     /// Include To/CC recipients (default: false)
     #[arg(long, default_value = "false")]

@@ -115,6 +115,7 @@ fn read_file_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, MailMcpErro
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Payloads {
+    Body,
     Metadata,
     Only(usize),
     All,
@@ -135,42 +136,28 @@ pub(crate) fn read_revision(
     Ok((parsed, source))
 }
 
+fn message_bytes(file: &[u8]) -> Option<&[u8]> {
+    let end = file.iter().position(|b| *b == b'\n')?;
+    let count = str::from_utf8(&file[..end])
+        .ok()?
+        .trim()
+        .parse::<usize>()
+        .ok()?;
+    file.get(end + 1..)?.get(..count)
+}
+
+pub(crate) fn parse_emlx_body(path: &Path) -> Result<ParsedEmail, MailMcpError> {
+    parse_emlx_internal(path, Payloads::Body)
+}
+
 fn parse_emlx_internal(path: &Path, payloads: Payloads) -> Result<ParsedEmail, MailMcpError> {
     let file_bytes = read_file_bounded(path, MAX_EMLX_BYTES)?;
 
-    let header_end = file_bytes.iter().position(|b| *b == b'\n').ok_or_else(|| {
-        MailMcpError::BodyFileNotFound {
-            path: path.to_path_buf(),
-        }
-    })?;
-
-    let byte_count: usize = str::from_utf8(&file_bytes[..header_end])
-        .map_err(|_| MailMcpError::BodyFileNotFound {
-            path: path.to_path_buf(),
-        })?
-        .trim()
-        .parse()
-        .map_err(|_| MailMcpError::BodyFileNotFound {
-            path: path.to_path_buf(),
+    let message = message_bytes(&file_bytes)
+        .and_then(|bytes| MessageParser::default().parse(bytes))
+        .ok_or_else(|| MailMcpError::BodyFileNotFound {
+            path: path.to_owned(),
         })?;
-
-    let email_start = header_end + 1;
-    let email_end = email_start.saturating_add(byte_count);
-    if file_bytes.len() < email_end {
-        return Err(MailMcpError::BodyFileNotFound {
-            path: path.to_path_buf(),
-        });
-    }
-
-    let email_bytes = &file_bytes[email_start..email_end];
-
-    // Parse the email content
-    let message = MessageParser::default().parse(email_bytes).ok_or_else(|| {
-        MailMcpError::BodyFileNotFound {
-            path: path.to_path_buf(),
-        }
-    })?;
-
     // Extract body text (prefer plain text, fallback to HTML)
     let body_text = message
         .text_body()
@@ -180,24 +167,31 @@ fn parse_emlx_internal(path: &Path, payloads: Payloads) -> Result<ParsedEmail, M
 
     let body_html = message.body_html(0).map(|s| s.to_string());
 
-    // Extract attachments
+    let attachments = if matches!(payloads, Payloads::Body) {
+        Vec::new()
+    } else {
+        read_attachments(&message, path, payloads)?
+    };
+    Ok(ParsedEmail {
+        body_text,
+        body_html,
+        attachments,
+    })
+}
+
+fn read_attachments(
+    message: &mail_parser::Message<'_>,
+    path: &Path,
+    payloads: Payloads,
+) -> Result<Vec<RawAttachment>, MailMcpError> {
     let mut attachments = Vec::new();
-    let mut names = HashMap::new();
-    for part in message.attachments() {
-        if let Some(name) = part
-            .attachment_name()
-            .and_then(sanitize_attachment_filename)
-        {
-            *names.entry(name.to_owned()).or_insert(0usize) += 1;
-        }
-    }
+    let names = attachment_name_counts(message);
     let mut external = None;
     for (index, attachment) in message.attachments().enumerate() {
-        let include_attachment_content = match payloads {
-            Payloads::Metadata => false,
-            Payloads::Only(requested) => requested == index,
-            Payloads::All => true,
-        };
+        if matches!(payloads, Payloads::Only(requested) if requested != index) {
+            continue;
+        }
+        let include_attachment_content = !matches!(payloads, Payloads::Metadata);
         let filename = attachment.attachment_name().map(ToString::to_string);
 
         // Get MIME type as string
@@ -207,27 +201,18 @@ fn parse_emlx_internal(path: &Path, payloads: Payloads) -> Result<ParsedEmail, M
         );
 
         let data = attachment.decoded();
-        let file = if let Some(name) = filename.as_deref().and_then(sanitize_attachment_filename)
-            && data.is_empty()
-            && names.get(name) == Some(&1)
-        {
-            if external.is_none() {
-                external = Some(external_files(path)?);
-            }
-            external
-                .as_ref()
-                .and_then(|files| files.get(name))
-                .and_then(Option::as_deref)
-        } else {
-            None
-        };
+        let name = filename
+            .as_deref()
+            .and_then(sanitize_attachment_filename)
+            .filter(|name| data.is_empty() && names.get(*name) == Some(&1));
+        let file = external_path(path, name, &mut external)?;
         let (size_bytes, content) =
             resolve_attachment_payload(file, data.as_ref(), include_attachment_content)?;
 
         // Check if inline based on content disposition
         let is_inline = attachment
             .content_disposition()
-            .is_some_and(|d| format!("{d:?}").to_lowercase().contains("inline"));
+            .is_some_and(|d| d.is_inline());
 
         attachments.push(RawAttachment {
             filename,
@@ -238,11 +223,35 @@ fn parse_emlx_internal(path: &Path, payloads: Payloads) -> Result<ParsedEmail, M
         });
     }
 
-    Ok(ParsedEmail {
-        body_text,
-        body_html,
-        attachments,
-    })
+    Ok(attachments)
+}
+
+fn attachment_name_counts(message: &mail_parser::Message<'_>) -> HashMap<String, usize> {
+    let mut names = HashMap::new();
+    for part in message.attachments() {
+        if let Some(name) = part
+            .attachment_name()
+            .and_then(sanitize_attachment_filename)
+        {
+            *names.entry(name.to_owned()).or_insert(0usize) += 1;
+        }
+    }
+    names
+}
+
+fn external_path<'a>(
+    path: &Path,
+    name: Option<&str>,
+    files: &'a mut Option<HashMap<String, Option<PathBuf>>>,
+) -> std::io::Result<Option<&'a Path>> {
+    let Some(name) = name else { return Ok(None) };
+    if files.is_none() {
+        *files = Some(external_files(path)?);
+    }
+    Ok(files
+        .as_ref()
+        .and_then(|index| index.get(name))
+        .and_then(Option::as_deref))
 }
 
 fn resolve_attachment_payload(
@@ -280,7 +289,7 @@ fn external_files(emlx_path: &Path) -> std::io::Result<HashMap<String, Option<Pa
     if !dir.try_exists()? || !crate::mail::locator::check_local_file_tree(root, &dir)? {
         return Ok(files);
     }
-    for entry in WalkDir::new(&dir).max_depth(4) {
+    for entry in WalkDir::new(&dir) {
         let entry = entry.map_err(std::io::Error::from)?;
         if entry.file_type().is_file()
             && crate::mail::locator::check_local_file_tree(root, entry.path())?
@@ -304,15 +313,12 @@ fn external_attachments_message_dir(emlx_path: &Path) -> Option<PathBuf> {
     Some(attachments_root.join(message_storage_id))
 }
 
-fn emlx_message_storage_id(emlx_path: &Path) -> Option<String> {
-    let file_name = emlx_path.file_name()?.to_str()?;
-    if let Some(stem) = file_name.strip_suffix(".partial.emlx") {
-        return Some(stem.to_string());
-    }
-
-    file_name
-        .strip_suffix(".emlx")
-        .map(std::string::ToString::to_string)
+pub(super) fn emlx_message_storage_id(emlx_path: &Path) -> Option<&str> {
+    let name = emlx_path.file_name()?.to_str()?;
+    let stem = name
+        .strip_suffix(".partial.emlx")
+        .or_else(|| name.strip_suffix(".emlx"))?;
+    (!stem.is_empty() && stem != "." && stem != "..").then_some(stem)
 }
 
 /// Return the filename only when it is a single, plain path component.
@@ -661,6 +667,12 @@ Hello, World!
             email.push_str("--b--\n");
             let path = dir.join("Messages/1.emlx");
             fs::write(&path, format!("{}\n{email}", email.len())).unwrap();
+            let (selected, _) = read_revision(&path, Payloads::Only(1)).expect("second only");
+            assert_eq!(selected.attachments.len(), 1);
+            assert_eq!(
+                selected.attachments[0].content.as_deref(),
+                Some(b"b.txt".as_slice())
+            );
             let parsed = parse_emlx(&path).unwrap();
             assert_eq!(
                 parsed.attachments[0].content.as_deref(),
@@ -829,5 +841,42 @@ Hello, World!
         assert_eq!(result.attachments.len(), 1);
         assert_eq!(result.attachments[0].size_bytes, 17);
         assert_eq!(result.attachments[0].content, None);
+    }
+    #[test]
+    fn selected_inline_named_file_is_independent_of_unrelated_external_payloads() {
+        let home = TempDir::new().expect("home");
+        let path = home.path().join("Messages/1.emlx");
+        fs::create_dir_all(path.parent().expect("messages")).expect("create");
+        let email = "Content-Type: multipart/mixed; boundary=b\n\n--b\nContent-Type: text/plain\n\nBody\n--b\nContent-Type: text/plain\nContent-Disposition: attachment; filename=inline.txt\n\nSelected\n--b\nContent-Type: text/plain\nContent-Disposition: attachment; filename=other.txt\n\n\n--b--\n";
+        fs::write(&path, format!("{}\n{email}", email.len())).expect("write");
+        let first = parse_emlx(&path).expect("all");
+        assert!(!first.attachments[0].is_inline);
+        fs::write(home.path().join("Attachments"), "invalid").expect("block discovery");
+        let (parsed, _) = read_revision(&path, Payloads::Only(0)).expect("embedded");
+        assert_eq!(
+            parsed.attachments[0].content.as_deref(),
+            Some(b"Selected".as_slice())
+        );
+        assert_eq!(
+            parse_emlx_body(&path).expect("body").body_text.as_deref(),
+            Some("Body")
+        );
+        assert!(parse_emlx(&path).is_err());
+    }
+
+    #[test]
+    fn external_names_are_unique_across_the_whole_message_tree() {
+        let home = TempDir::new().expect("home");
+        let dir = home.path().join("Attachments/1");
+        fs::create_dir_all(dir.join("2/a/b/c")).expect("deep");
+        fs::write(dir.join("notes.txt"), "a").expect("first");
+        fs::write(dir.join("2/a/b/c/notes.txt"), "b").expect("second");
+        let files = external_files(&home.path().join("Messages/1.emlx")).expect("walk");
+        assert_eq!(files.get("notes.txt"), Some(&None));
+        assert!(
+            external_files(&home.path().join("Messages/.emlx"))
+                .expect("bad stem")
+                .is_empty()
+        );
     }
 }

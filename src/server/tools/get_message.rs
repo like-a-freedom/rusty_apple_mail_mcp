@@ -208,7 +208,12 @@ fn read_content(
     mut result: GetMessageResult,
     params: &GetMessageParams,
 ) -> Result<GetMessageResponse, MailMcpError> {
-    let (parsed, source) = match read_revision(path, Payloads::Metadata) {
+    let payloads = if params.include_attachments_summary {
+        Payloads::Metadata
+    } else {
+        Payloads::Body
+    };
+    let (parsed, source) = match read_revision(path, payloads) {
         Ok(data) => data,
         Err(MailMcpError::BodyFileNotFound { .. }) => {
             return Ok(GetMessageResponse::partial(

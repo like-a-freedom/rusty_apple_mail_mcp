@@ -39,6 +39,19 @@ pub struct ContentWindow {
 
 pub use crate::mail::revision::compute_source_revision;
 
+pub(crate) fn check_revision(
+    source_revision: &str,
+    expected_revision: &str,
+) -> Result<(), DeliveryError> {
+    if source_revision != expected_revision {
+        return Err(DeliveryError::RevisionMismatch {
+            expected: expected_revision.to_string(),
+            got: source_revision.to_string(),
+        });
+    }
+    Ok(())
+}
+
 /// Slice canonical normalized content into a bounded Window.
 ///
 /// Prefers cutting at paragraph or newline boundaries when close to the limit.
@@ -61,12 +74,7 @@ pub fn slice_content(
         str::from_utf8(content).map_err(|err| DeliveryError::InvalidUtf8Boundary {
             offset: err.valid_up_to(),
         })?;
-    if source_revision != expected_revision {
-        return Err(DeliveryError::RevisionMismatch {
-            expected: expected_revision.to_string(),
-            got: source_revision.to_string(),
-        });
-    }
+    check_revision(source_revision, expected_revision)?;
     if offset > content.len() {
         return Err(DeliveryError::OffsetOutOfBounds {
             offset,
@@ -142,17 +150,7 @@ pub enum DeliveryError {
 
 impl From<DeliveryError> for crate::error::MailMcpError {
     fn from(err: DeliveryError) -> Self {
-        match err {
-            DeliveryError::RevisionMismatch { .. } => {
-                crate::error::MailMcpError::Validation(err.to_string())
-            }
-            DeliveryError::OffsetOutOfBounds { .. } => {
-                crate::error::MailMcpError::Validation(err.to_string())
-            }
-            DeliveryError::InvalidUtf8Boundary { .. } => {
-                crate::error::MailMcpError::Validation(err.to_string())
-            }
-        }
+        crate::error::MailMcpError::Validation(err.to_string())
     }
 }
 

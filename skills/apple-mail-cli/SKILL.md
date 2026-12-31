@@ -78,7 +78,10 @@ lookup ends with `has_more` false.
 `get-message` returns one message. Recipients come only when you ask for them.
 If a local file cannot be matched within the selected mailbox, report the missing content.
 Previews skip files with a missing or conflicting indexed Message-ID.
-After Mail finishes syncing, retry `get-message` to refresh the file lookup.
+After Mail finishes syncing, retry `get-message` to refresh the file lookup. A full
+download takes precedence over its partial copy. To read only the body when the
+attachment directory is unavailable, pass `--include-attachments-summary false`.
+For metadata alone, also pass `--include-body false`. Both options default to true.
 A partial response without a continuation offset cannot be resumed.
 
 Continue only when `window.next_offset` is present. Pass it with the returned
@@ -97,7 +100,8 @@ Attachment IDs come from `get-message` output and look like `{message_id}:{index
 with `complete: true` and no next offset. Report the limitation and stop paging.
 PPTX text follows presentation order and excludes unreferenced slides. The XML budget is 32 MiB.
 For XLSX only `xl/worksheets/sheet1.xml` is extracted. It can differ from the first visible sheet.
-External filenames must be unique in both the message and its attachment directory.
+External filenames must be unique in both the message and its entire attachment tree.
+If the attachment changes during paging, restart at offset 0 even if extraction now fails.
 Report ambiguous files as unavailable.
 
 Done when: every attachment you cite is complete for delivery, partial with its continuation

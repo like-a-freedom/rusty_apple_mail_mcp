@@ -128,6 +128,9 @@ pub fn get_attachment_content_with_conn(
         extraction_method: attachment.extraction_method,
     };
     let Some(text) = attachment.content else {
+        if let Some(expected) = params.source_revision.as_deref() {
+            crate::server::content_delivery::check_revision(&revision, expected)?;
+        }
         let reason = result
             .extraction_method
             .as_deref()
@@ -729,5 +732,41 @@ mod tests {
         );
         assert!(response.guidance.unwrap().contains("Other worksheets"));
         assert_eq!(response.attachment.unwrap().content.as_deref(), Some("111"));
+    }
+    #[test]
+    fn changed_attachment_invalidates_continuation_even_when_extraction_fails() {
+        let (_db, repo) = make_test_repo();
+        let home = TempDir::new().expect("home");
+        let config = make_test_config(&home, None);
+        let dir = home.path().join("V10/account-a/INBOX.mbox");
+        fs::create_dir_all(dir.join("Messages")).expect("mailbox");
+        let email = "Content-Type: multipart/mixed; boundary=b\n\n--b\nContent-Type: text/plain\n\nBody\n--b\nContent-Type: text/plain\nContent-Disposition: attachment; filename=test.txt\n\n\n--b--\n";
+        fs::write(
+            dir.join("Messages/1.emlx"),
+            format!("{}\n{email}", email.len()),
+        )
+        .expect("message");
+        let path = dir.join("Attachments/1/1/test.txt");
+        fs::create_dir_all(path.parent().expect("parent")).expect("directory");
+        fs::write(&path, "original").expect("payload");
+        let read =
+            |params| get_attachment_content_with_conn(&config, &repo, &test_locator(), params);
+        let mut params = GetAttachmentParams {
+            message_id: "1".into(),
+            attachment_id: "1:0".into(),
+            limit: 3,
+            offset: 0,
+            source_revision: None,
+        };
+        let window = read(params.clone()).expect("first").window.expect("window");
+        params.source_revision = Some(window.source_revision);
+        params.offset = window.next_offset.expect("more");
+        fs::write(path, [0xff; 8]).expect("replace");
+        assert!(
+            read(params)
+                .expect_err("stale")
+                .to_string()
+                .contains("revision mismatch")
+        );
     }
 }

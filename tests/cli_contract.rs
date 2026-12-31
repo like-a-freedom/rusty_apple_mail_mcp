@@ -1552,3 +1552,42 @@ fn search_rejects_empty_filters_and_reversed_dates() {
     );
     assert_eq!(error["error_kind"], "bad_date");
 }
+
+#[test]
+fn message_content_switches_accept_explicit_false_and_bare_flags() {
+    let (_home, dir, version) = seed_mail();
+    let read = |flags: &[&str]| {
+        let out = cli()
+            .args([
+                "--mail-directory",
+                &dir,
+                "--mail-version",
+                &version,
+                "get-message",
+                "--message-id",
+                "1",
+            ])
+            .args(flags)
+            .output()
+            .expect("cli");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).expect("message")
+    };
+    let default = read(&[]);
+    assert!(default["message"]["body"].is_string());
+    assert_eq!(read(&["--include-attachments-summary", "false"]), default);
+    assert_eq!(
+        read(&["--include-body", "--include-attachments-summary"]),
+        default
+    );
+    let meta = read(&[
+        "--include-body=false",
+        "--include-attachments-summary=false",
+    ]);
+    assert!(meta["message"]["body"].is_null());
+    assert!(meta["window"].is_null());
+}
