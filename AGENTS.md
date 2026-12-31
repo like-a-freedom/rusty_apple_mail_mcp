@@ -671,3 +671,11 @@ Before submitting any code, verify that NONE of these are present:
 - Param struct without `#[serde(deny_unknown_fields)]`
 - Mapping errors to MCP results inside domain functions
 - Behaviour change shipped while `skills/apple-mail-cli/` still describes the old behaviour
+
+## Local Cargo commands
+
+- For local Rust builds, checks, tests, and lints that call Cargo directly, use the `cargo gc` CLI (for example, `cargo gc build`, `cargo gc check`, `cargo gc test`, and `cargo gc clippy`). Preserve the documented arguments and use project-specific wrappers where required.
+
+## Deep research
+
+For deep research, use `keenable` CLI for web sources and `giftsofprometheus` CLI alongside it when AI engineering talks and transcripts are relevant. Follow the `keenable-cli` and `giftsofprometheus` skills for usage.
