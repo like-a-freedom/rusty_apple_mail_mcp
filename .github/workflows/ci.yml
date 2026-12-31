@@ -20,10 +20,10 @@ jobs:
     name: Checks (fmt, clippy, tests, coverage)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7.0.1
 
       - name: Set up Rust toolchain
-        uses: actions-rust-lang/setup-rust-toolchain@v1.16.1
+        uses: actions-rust-lang/setup-rust-toolchain@v2.0.2
         with:
           toolchain: stable
           components: rustfmt, clippy, llvm-tools-preview
@@ -34,11 +34,11 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Run clippy
-        run: cargo clippy --all-targets --all-features -- -D warnings
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
       - name: Run tests
         if: github.event_name == 'pull_request'
-        run: cargo test --all --no-fail-fast
+        run: cargo test --locked --all --no-fail-fast
 
       - name: Install cargo-llvm-cov
         if: github.event_name != 'pull_request'
@@ -48,11 +48,11 @@ jobs:
         if: github.event_name != 'pull_request'
         env:
           CARGO_INCREMENTAL: 0
-        run: cargo llvm-cov --workspace --all-features --lcov --output-path lcov.info --no-fail-fast
+        run: cargo llvm-cov --locked --workspace --all-features --lcov --output-path lcov.info --no-fail-fast
 
       - name: Upload coverage to Codecov
         if: github.event_name != 'pull_request'
-        uses: codecov/codecov-action@v6
+        uses: codecov/codecov-action@v7.2.0
         with:
           files: ./lcov.info
           flags: coverage
@@ -77,10 +77,10 @@ jobs:
             target: aarch64-apple-darwin
             bin: rusty_apple_mail_mcp_macos_aarch64
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7.0.1
 
       - name: Set up Rust toolchain
-        uses: actions-rust-lang/setup-rust-toolchain@v1.16.1
+        uses: actions-rust-lang/setup-rust-toolchain@v2.0.2
         with:
           toolchain: stable
           cache: true
@@ -88,7 +88,7 @@ jobs:
           target: ${{ matrix.platform.target }}
 
       - name: Build binary
-        run: cargo build --bin rusty_apple_mail_mcp --release --target ${{ matrix.platform.target }}
+        run: cargo build --locked --bin rusty_apple_mail_mcp --release --target ${{ matrix.platform.target }}
 
       - name: Prepare artifact
         run: |
@@ -101,7 +101,7 @@ jobs:
 
       - name: Upload release assets
         if: github.event_name == 'release'
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@v3.1.1
         with:
           tag_name: ${{ github.ref_name }}
           files: |
