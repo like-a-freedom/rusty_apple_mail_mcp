@@ -3,56 +3,22 @@ use rusqlite::{Connection, OpenFlags};
 use std::path::Path;
 use std::time::Duration;
 
-/// Percent-encode a filesystem path for use in a `file:` URI.
-///
-/// Encodes characters that are not safe in URI paths per RFC 3986.
-/// The space character (` ` → `%20`) is the most common case in Apple Mail
-/// paths (e.g., `Envelope Index`).
-fn percent_encode_path(path: &Path) -> String {
-    let s = path.to_string_lossy();
-    let mut result = String::with_capacity(s.len() * 3);
-    for byte in s.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' | b':' => {
-                result.push(byte as char)
-            }
-            b' ' => result.push_str("%20"),
-            _ => result.push_str(&format!("{:02X}", byte)),
-        }
-    }
-    result
-}
-
 /// Determine whether a SQLite error indicates a locked/busy database.
 fn is_locked_error(e: &rusqlite::Error) -> bool {
-    let msg = e.to_string();
-    msg.contains("locked") || msg.contains("busy")
+    matches!(
+        e.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+    )
 }
-
-/// Determine whether a SQLite error is likely caused by macOS TCC permissions.
-///
-/// SQLite error 14 (CANTOPEN) on a file that exists usually means the process
-/// lacks the macOS Full Disk Access entitlement needed to read `~/Library/Mail`.
-fn is_likely_tcc_error(e: &rusqlite::Error) -> bool {
-    let msg = e.to_string();
-    msg.contains("unable to open database") || msg.contains("authorization denied")
-}
-
-/// macOS TCC guidance added to error messages when the database file exists
-/// but cannot be opened.
-const TCC_GUIDANCE: &str = " Ensure the application has Full Disk Access: \
-     System Settings → Privacy & Security → Full Disk Access. \
-     Add your terminal, IDE, or the MCP server host process, then retry.";
 
 /// Open the Envelope Index database in read-only mode.
 ///
-/// Uses `SQLite` URI to prevent any accidental writes.
+/// Uses native filesystem paths and explicit read-only flags.
 /// The connection stays read-only, but it must still observe the active `WAL`
 /// so newly indexed Mail messages remain visible before checkpointing.
 ///
 /// Retries up to 3 times with exponential backoff when the database is locked
-/// by Apple Mail, and augments error messages with macOS TCC guidance when
-/// the file exists but cannot be opened (likely a permission issue).
+/// by Apple Mail. Other open failures retain their native SQLite error.
 ///
 /// # Errors
 ///
@@ -66,15 +32,12 @@ pub fn open_readonly(path: impl AsRef<Path>) -> Result<Connection, MailMcpError>
             path: path.to_owned(),
         });
     }
-    let uri = format!("file:{}?mode=ro", percent_encode_path(path));
 
     const MAX_RETRIES: u32 = 3;
     for attempt in 0..MAX_RETRIES {
         match Connection::open_with_flags(
-            &uri,
-            OpenFlags::SQLITE_OPEN_READ_ONLY
-                | OpenFlags::SQLITE_OPEN_URI
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         ) {
             Ok(conn) => return Ok(conn),
             Err(e) => {
@@ -86,15 +49,7 @@ pub fn open_readonly(path: impl AsRef<Path>) -> Result<Connection, MailMcpError>
                 if is_locked_error(&e) {
                     let msg = format!(
                         "Database is locked by Apple Mail after {MAX_RETRIES} retries. \
-                         Close Apple Mail or wait for it to finish indexing.{TCC_GUIDANCE}"
-                    );
-                    return Err(MailMcpError::DatabaseLocked(msg));
-                }
-                if is_likely_tcc_error(&e) {
-                    let msg = format!(
-                        "Cannot open database at {}.{}",
-                        path.display(),
-                        TCC_GUIDANCE
+                         Close Apple Mail or wait for it to finish indexing."
                     );
                     return Err(MailMcpError::DatabaseLocked(msg));
                 }
@@ -111,6 +66,27 @@ mod tests {
     use super::*;
     use std::fs;
     use tempfile::TempDir;
+
+    #[test]
+    fn open_readonly_preserves_unicode_and_uri_punctuation() {
+        let dir = TempDir::new().expect("directory");
+        for name in ["Почта", "Mail#2", "Mail?mode=rw", "Mail%20", "Mail Data"] {
+            let path = dir.path().join(name);
+            let writer = Connection::open(&path).expect("create");
+            writer
+                .execute_batch(
+                    "CREATE TABLE evidence (value TEXT); INSERT INTO evidence VALUES ('exact');",
+                )
+                .expect("seed");
+            drop(writer);
+            let reader = open_readonly(&path).expect("read exact path");
+            let value: String = reader
+                .query_row("SELECT value FROM evidence", [], |row| row.get(0))
+                .expect("read");
+            assert_eq!(value, "exact");
+            assert!(reader.execute("DELETE FROM evidence", []).is_err());
+        }
+    }
 
     #[test]
     fn open_missing_db_returns_not_found_error() {
@@ -230,21 +206,6 @@ mod tests {
     }
 
     #[test]
-    fn percent_encode_path_encodes_spaces() {
-        let path = std::path::PathBuf::from("/Users/test/Library/Mail/V10/MailData/Envelope Index");
-        assert_eq!(
-            percent_encode_path(&path),
-            "/Users/test/Library/Mail/V10/MailData/Envelope%20Index"
-        );
-    }
-
-    #[test]
-    fn percent_encode_path_preserves_safe_characters() {
-        let path = std::path::PathBuf::from("/Users/test/Mail/V10/db.sqlite");
-        assert_eq!(percent_encode_path(&path), "/Users/test/Mail/V10/db.sqlite");
-    }
-
-    #[test]
     fn open_valid_sqlite_with_space_in_path() {
         let temp_dir = TempDir::new().expect("temp dir");
         let db_dir = temp_dir.path().join("Mail Data");
@@ -337,33 +298,6 @@ mod tests {
     }
 
     #[test]
-    fn is_likely_tcc_error_detects_cantopen() {
-        let err = rusqlite::Error::SqliteFailure(
-            rusqlite::ffi::Error::new(14),
-            Some("unable to open database file".to_string()),
-        );
-        assert!(is_likely_tcc_error(&err));
-    }
-
-    #[test]
-    fn is_likely_tcc_error_detects_permission_denied() {
-        let err = rusqlite::Error::SqliteFailure(
-            rusqlite::ffi::Error::new(14),
-            Some("authorization denied".to_string()),
-        );
-        assert!(is_likely_tcc_error(&err));
-    }
-
-    #[test]
-    fn is_likely_tcc_error_ignores_corrupt() {
-        let err = rusqlite::Error::SqliteFailure(
-            rusqlite::ffi::Error::new(26),
-            Some("file is not a database".to_string()),
-        );
-        assert!(!is_likely_tcc_error(&err));
-    }
-
-    #[test]
     fn open_readonly_retries_on_locked() {
         use std::time::Instant;
 
@@ -385,11 +319,5 @@ mod tests {
             elapsed < Duration::from_millis(50),
             "should succeed without delay when no lock, took {elapsed:?}"
         );
-    }
-
-    #[test]
-    fn tcc_guidance_appears_in_error_message() {
-        // Verify TCC_GUIDANCE is a non-empty string containing "Full Disk Access"
-        assert!(TCC_GUIDANCE.contains("Full Disk Access"));
     }
 }

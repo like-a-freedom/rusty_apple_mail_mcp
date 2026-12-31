@@ -46,6 +46,12 @@ impl SqliteMailRepository {
         })
     }
 
+    fn lock_connection(&self) -> Result<std::sync::MutexGuard<'_, Connection>, MailMcpError> {
+        self.conn
+            .lock()
+            .map_err(|_| MailMcpError::Config("SQLite connection lock was poisoned".to_string()))
+    }
+
     /// Get the detected epoch offset.
     pub fn epoch_offset(&self) -> i64 {
         self.epoch_offset
@@ -68,7 +74,7 @@ impl MailRepository for SqliteMailRepository {
         subject: Option<&SubjectCriterion>,
     ) -> Result<Vec<MessageRow>, MailMcpError> {
         let (criterion, filters) = resolve_criterion(&params, subject);
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_connection()?;
         search_messages_by_criterion(&conn, criterion.as_ref(), &filters)
     }
 
@@ -79,7 +85,7 @@ impl MailRepository for SqliteMailRepository {
         include_total: bool,
     ) -> Result<MessagePage, MailMcpError> {
         let (criterion, filters) = resolve_criterion(&params, subject);
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self.lock_connection()?;
         let (rows, total_matches) =
             search_page_by_criterion(&mut conn, criterion.as_ref(), &filters, include_total)?;
         Ok(MessagePage {
@@ -94,32 +100,32 @@ impl MailRepository for SqliteMailRepository {
         subject: Option<&SubjectCriterion>,
     ) -> Result<u64, MailMcpError> {
         let (criterion, filters) = resolve_criterion(params, subject);
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_connection()?;
         count_messages_by_criterion(&conn, criterion.as_ref(), &filters)
     }
 
     fn get_message(&self, id: i64) -> Result<Option<MessageRow>, MailMcpError> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_connection()?;
         get_message_by_id(&conn, id)
     }
 
     fn get_recipients(&self, message_id: i64) -> Result<Vec<(String, i32)>, MailMcpError> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_connection()?;
         get_recipients(&conn, message_id)
     }
 
     fn list_mailboxes(&self) -> Result<Vec<(i64, String)>, MailMcpError> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_connection()?;
         list_mailboxes(&conn)
     }
 
     fn list_accounts(&self) -> Result<Vec<AccountRow>, MailMcpError> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_connection()?;
         crate::db::accounts::list_accounts(&conn)
     }
 
     fn count_messages_in_mailbox(&self, mailbox_id: i64) -> Result<i64, MailMcpError> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_connection()?;
         count_messages_in_mailbox(&conn, mailbox_id)
     }
 
@@ -128,7 +134,7 @@ impl MailRepository for SqliteMailRepository {
     }
 
     fn address_exists(&self, address: &str) -> Result<bool, MailMcpError> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_connection()?;
         crate::db::messages::address_exists(&conn, address)
     }
 
@@ -139,7 +145,7 @@ impl MailRepository for SqliteMailRepository {
         if message_ids.is_empty() {
             return Ok(HashMap::new());
         }
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_connection()?;
         let placeholders = std::iter::repeat_n("?", message_ids.len())
             .collect::<Vec<_>>()
             .join(", ");
@@ -255,6 +261,16 @@ mod tests {
 
         let repo = SqliteMailRepository::new(&db_path).unwrap();
         (temp_dir, repo)
+    }
+
+    #[test]
+    fn poisoned_connection_returns_domain_error() {
+        let (_temp, repo) = make_test_repo();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = repo.conn().lock().unwrap();
+            panic!("test poison");
+        }));
+        assert!(matches!(repo.get_message(1), Err(MailMcpError::Config(_))));
     }
 
     #[test]

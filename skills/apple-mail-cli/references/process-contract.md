@@ -39,7 +39,9 @@ A structured error carries `error_kind`, `message`, and `guidance`.
 - Broaden the query only after `outcome: "not_found"` on a first Page (offset 0) proves the current
   evidence path failed. A `not_found` at a nonzero offset closes the traversal: restart at offset 0
   with the same filters instead.
-- Retry only retryable or unavailable failures.
+- Retry a database lock after a delay. A SQLite open failure can also surface as
+  `internal_error`. Check the exact path and read permissions before retrying.
+- Account IDs in Scope and account Filters are literal. Use the spelling from discovery.
 - Ask for access or configuration when Full Disk Access, the mail path, the mail version, the account selector, or the Scope is missing.
 
 Done when: your answer separates retrieved evidence from missing data, partial delivery, extraction

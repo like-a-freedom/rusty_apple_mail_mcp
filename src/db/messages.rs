@@ -219,7 +219,11 @@ fn build_search_predicate(
         mailbox,
         ..
     } = *filters;
-    let epoch_offset = detect_epoch_offset_seconds(conn)?;
+    let epoch_offset = if date_from.is_some() || date_to.is_some() {
+        detect_epoch_offset_seconds(conn)?
+    } else {
+        0
+    };
 
     let mut conditions: Vec<String> = Vec::new();
     let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
@@ -272,20 +276,19 @@ fn build_search_predicate(
     }
 
     if let Some(account_id) = account {
-        conditions.push("mb.url LIKE ?".to_string());
-        params.push(Box::new(format!("{account_id}/%")));
+        conditions.push("instr(mb.url, ?) = 1".to_string());
+        params.push(Box::new(format!("{account_id}/")));
     }
-
     if let Some(account_ids) = allowed_accounts {
         if account_ids.is_empty() {
             conditions.push("1 = 0".to_string());
         } else {
-            let account_conditions = std::iter::repeat_n("mb.url LIKE ?", account_ids.len())
+            let clauses = std::iter::repeat_n("instr(mb.url, ?) = 1", account_ids.len())
                 .collect::<Vec<_>>()
                 .join(" OR ");
-            conditions.push(format!("({account_conditions})"));
-            for account_id in account_ids {
-                params.push(Box::new(format!("{account_id}/%")));
+            conditions.push(format!("({clauses})"));
+            for id in account_ids {
+                params.push(Box::new(format!("{id}/")));
             }
         }
     }
@@ -320,11 +323,19 @@ pub fn search_messages_by_criterion(
     subject: Option<&SubjectCriterion>,
     filters: &SearchFilters<'_>,
 ) -> Result<Vec<MessageRow>, MailMcpError> {
+    let predicate = build_search_predicate(conn, subject, filters)?;
+    select_page(conn, predicate, filters)
+}
+
+fn select_page(
+    conn: &Connection,
+    predicate: SearchPredicate,
+    filters: &SearchFilters<'_>,
+) -> Result<Vec<MessageRow>, MailMcpError> {
     let SearchPredicate {
         where_clause,
         mut params,
-    } = build_search_predicate(conn, subject, filters)?;
-
+    } = predicate;
     let sql = format!(
         r#"
         SELECT
@@ -389,11 +400,15 @@ pub fn count_messages_by_criterion(
     subject: Option<&SubjectCriterion>,
     filters: &SearchFilters<'_>,
 ) -> Result<u64, MailMcpError> {
+    let predicate = build_search_predicate(conn, subject, filters)?;
+    count_rows(conn, &predicate)
+}
+
+fn count_rows(conn: &Connection, predicate: &SearchPredicate) -> Result<u64, MailMcpError> {
     let SearchPredicate {
         where_clause,
         params,
-    } = build_search_predicate(conn, subject, filters)?;
-
+    } = predicate;
     let sql = format!(
         r#"
         SELECT COUNT(*)
@@ -435,11 +450,23 @@ pub fn search_page_by_criterion(
     }
 
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
-    let total = count_messages_by_criterion(&tx, subject, filters)?;
-    let rows = search_messages_by_criterion(&tx, subject, filters)?;
+    let predicate = build_search_predicate(&tx, subject, filters)?;
+    let total = count_rows(&tx, &predicate)?;
+    #[cfg(test)]
+    COUNT_CHECKPOINT.with(|checkpoint| {
+        if let Some(callback) = checkpoint.borrow_mut().take() {
+            callback();
+        }
+    });
+    let rows = select_page(&tx, predicate, filters)?;
     tx.commit()?;
 
     Ok((rows, Some(total)))
+}
+
+#[cfg(test)]
+thread_local! {
+    static COUNT_CHECKPOINT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
 }
 
 /// Returns `true` if the given email address exists in the normalized address table.
@@ -663,6 +690,49 @@ mod tests {
         )
         .expect("seed hyphenated test schema");
         conn
+    }
+
+    #[test]
+    fn account_scope_treats_wildcards_and_case_literally() {
+        let conn = make_test_db();
+        conn.execute(
+            "UPDATE mailboxes SET url = 'imap://a_b%/INBOX' WHERE ROWID = 1",
+            [],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO mailboxes VALUES (2, 'imap://axbX/INBOX')", [])
+            .unwrap();
+        conn.execute("UPDATE messages SET mailbox = 2 WHERE ROWID = 2", [])
+            .unwrap();
+        let allowed = vec!["imap://a_b%".to_string()];
+        let filters = SearchFilters {
+            allowed_accounts: Some(&allowed),
+            limit: 20,
+            ..Default::default()
+        };
+        let rows = search_messages_by_criterion(&conn, None, &filters).unwrap();
+        assert_eq!(
+            rows.iter().map(|row| row.rowid).collect::<Vec<_>>(),
+            vec![1]
+        );
+        assert_eq!(
+            count_messages_by_criterion(&conn, None, &filters).unwrap(),
+            1
+        );
+        let exact = SearchFilters {
+            account: Some("imap://a_b%"),
+            allowed_accounts: None,
+            ..filters
+        };
+        assert_eq!(count_messages_by_criterion(&conn, None, &exact).unwrap(), 1);
+        let different_case = SearchFilters {
+            account: Some("IMAP://a_b%"),
+            ..exact
+        };
+        assert_eq!(
+            count_messages_by_criterion(&conn, None, &different_case).unwrap(),
+            0
+        );
     }
 
     #[test]
@@ -1400,11 +1470,8 @@ mod tests {
             ..Default::default()
         };
 
-        let tx = reader
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)
-            .expect("deferred read transaction");
-        let before = count_messages_by_criterion(&tx, Some(&subject), &filters).unwrap();
-
+        COUNT_CHECKPOINT.with(|checkpoint| {
+            *checkpoint.borrow_mut() = Some(Box::new(move || {
         // A writer commits a fourth row after the reader's first statement.
         writer
             .execute_batch(
@@ -1418,10 +1485,12 @@ mod tests {
             )
             .expect("writer commit");
 
-        let rows = search_messages_by_criterion(&tx, Some(&subject), &filters).unwrap();
-        tx.commit().expect("commit read transaction");
+            }));
+        });
+        let (rows, before) =
+            search_page_by_criterion(&mut reader, Some(&subject), &filters, true).unwrap();
 
-        assert_eq!(before, 3);
+        assert_eq!(before, Some(3));
         assert_eq!(
             rows.len(),
             3,
