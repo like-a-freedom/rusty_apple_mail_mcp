@@ -73,73 +73,51 @@ pub struct MailboxResult {
     pub message_count: i64,
 }
 
+impl MailboxResult {
+    fn from_count((url, message_count): (String, i64)) -> Self {
+        Self {
+            name: crate::domain::extract_mailbox_name(&url),
+            url,
+            message_count,
+        }
+    }
+}
+
 /// Execute `list_accounts` using the repository trait.
 ///
 /// # Errors
 ///
 /// Returns an error if the database cannot be accessed.
-#[allow(clippy::ptr_arg, clippy::needless_pass_by_value)]
 pub fn list_accounts_with_conn(
     config: &MailConfig,
     repo: &dyn MailRepository,
     params: ListAccountsParams,
 ) -> Result<ListAccountsResponse, MailMcpError> {
-    let accounts = repo
-        .list_accounts()?
-        .into_iter()
-        .filter(|account| config.is_account_allowed(&account.account_id))
-        .collect::<Vec<_>>();
-
-    if accounts.is_empty() {
+    let listings =
+        repo.account_listings(params.include_mailboxes, |id| config.is_account_allowed(id))?;
+    if listings.is_empty() {
         return Ok(ListAccountsResponse::not_found(
             "No mail accounts were derived from mailbox URLs. Apple Mail may not be configured.",
         ));
     }
-
-    // Pre-load mailboxes if requested
-    let mailboxes_by_account = if params.include_mailboxes {
-        let all_mailboxes = repo
-            .list_mailboxes()?
-            .into_iter()
-            .filter(|(_, url)| config.is_mailbox_allowed(url))
-            .collect::<Vec<_>>();
-
-        let mut grouped: std::collections::BTreeMap<String, Vec<(i64, String)>> =
-            std::collections::BTreeMap::new();
-        for (id, url) in all_mailboxes {
-            if let Some(account_id) = crate::db::mailbox_account_id(&url) {
-                grouped.entry(account_id).or_default().push((id, url));
-            }
-        }
-        grouped
-    } else {
-        std::collections::BTreeMap::new()
-    };
-
-    let accounts: Vec<AccountResult> = accounts
+    let accounts = listings
         .into_iter()
-        .map(|account| {
-            let mailboxes = if params.include_mailboxes {
-                mailboxes_by_account.get(&account.account_id).map(|mbs| {
-                    mbs.iter()
-                        .map(|(id, url)| MailboxResult {
-                            name: crate::domain::extract_mailbox_name(url),
-                            url: url.clone(),
-                            message_count: repo.count_messages_in_mailbox(*id).unwrap_or(0),
-                        })
+        .map(|listing| {
+            let account = listing.account;
+            let metadata = config.account_metadata(&account.account_id);
+            let mailboxes =
+                (params.include_mailboxes && !listing.mailboxes.is_empty()).then(|| {
+                    listing
+                        .mailboxes
+                        .into_iter()
+                        .map(MailboxResult::from_count)
                         .collect()
-                })
-            } else {
-                None
-            };
-
+                });
             AccountResult {
-                account_name: config
-                    .account_metadata(&account.account_id)
-                    .and_then(|metadata| metadata.account_name.clone()),
-                email: config
-                    .account_metadata(&account.account_id)
-                    .and_then(|metadata| metadata.email.clone()),
+                account_name: metadata
+                    .and_then(|m| m.account_name.as_deref())
+                    .map(str::to_owned),
+                email: metadata.and_then(|m| m.email.as_deref()).map(str::to_owned),
                 account_id: account.account_id,
                 account_type: account.account_type,
                 mailbox_count: account.mailbox_count,
@@ -223,6 +201,37 @@ mod tests {
         ListAccountsParams {
             include_mailboxes: false,
         }
+    }
+
+    #[test]
+    fn empty_mailboxes_remain_visible_and_totals_match_details() {
+        let (home, repo) = make_test_repo();
+        let writer = rusqlite::Connection::open(home.path().join("test.db")).expect("writer");
+        writer
+            .execute_batch(
+                "INSERT INTO mailboxes VALUES(3, 'imap://account-a/Archive'),(4,'bad-url');",
+            )
+            .expect("mailboxes");
+        let (_root, config) = make_test_config();
+        let result = list_accounts_with_conn(
+            &config,
+            &repo,
+            ListAccountsParams {
+                include_mailboxes: true,
+            },
+        )
+        .expect("list");
+        let account = result
+            .accounts
+            .iter()
+            .find(|row| row.account_id == "imap://account-a")
+            .expect("account");
+        let mailboxes = account.mailboxes.as_ref().expect("details");
+        assert_eq!(account.mailbox_count, 2);
+        assert_eq!(account.message_count, 2);
+        assert_eq!(mailboxes[0].name, "Archive");
+        assert_eq!(mailboxes[0].message_count, 0);
+        assert_eq!(mailboxes[1].message_count, 2);
     }
 
     #[test]

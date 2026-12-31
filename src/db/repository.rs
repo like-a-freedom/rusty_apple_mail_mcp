@@ -72,10 +72,8 @@ pub trait MailRepository: Send + Sync {
 
     /// Run a Page query, optionally with an exact count.
     ///
-    /// The default implementation issues two searches. The production SQLite
-    /// adapter overrides this to read the count and the lookahead rows inside
-    /// one snapshot; backends that cannot offer that still return a correct
-    /// pair, just from two observations.
+    /// SQLite reads the count and lookahead rows in one snapshot. The fallback
+    /// counts separately and requires stable pagination during the call.
     fn search_messages_page(
         &self,
         params: SearchParams,
@@ -103,11 +101,29 @@ pub trait MailRepository: Send + Sync {
         params: &SearchParams,
         subject: Option<&SubjectCriterion>,
     ) -> Result<u64, MailMcpError> {
-        let mut counting = params.clone();
-        counting.limit = u32::MAX;
-        counting.offset = 0;
-        let rows = self.search_messages_matching(counting, subject)?;
-        Ok(u64::try_from(rows.len()).unwrap_or(u64::MAX))
+        const BATCH: u32 = 100;
+        let mut offset = 0u32;
+        let mut previous = None;
+        loop {
+            let request = SearchParams {
+                limit: BATCH,
+                offset,
+                ..params.clone()
+            };
+            let rows = self.search_messages_matching(request, subject)?;
+            let Some(first) = rows.first() else {
+                return Ok(u64::from(offset));
+            };
+            if previous == Some(first.rowid) || rows.len() > BATCH as usize {
+                return Err(MailMcpError::Config(
+                    "Repository did not respect count pagination".into(),
+                ));
+            }
+            previous = Some(first.rowid);
+            offset = offset.checked_add(rows.len() as u32).ok_or_else(|| {
+                MailMcpError::Validation("Exact count exceeds the repository offset range.".into())
+            })?;
+        }
     }
 
     /// Get a single message by row ID.

@@ -1,6 +1,6 @@
 //! SQLite implementation of the MailRepository trait.
 
-use crate::db::accounts::AccountRow;
+use crate::db::accounts::{AccountListing, AccountRow};
 use crate::db::connection::open_readonly;
 use crate::db::epoch::detect_epoch_offset_seconds;
 use crate::db::mailboxes::{count_messages_in_mailbox, list_mailboxes};
@@ -209,6 +209,48 @@ impl dyn MailRepository + '_ {
     // owns the connection needed to group related reads in a single snapshot.
     fn sqlite_adapter(&self) -> Option<&SqliteMailRepository> {
         MailRepository::as_any(self).downcast_ref()
+    }
+
+    pub(crate) fn account_listings(
+        &self,
+        include_mailboxes: bool,
+        allowed: impl Fn(&str) -> bool,
+    ) -> Result<Vec<AccountListing>, MailMcpError> {
+        if let Some(sqlite) = self.sqlite_adapter() {
+            let conn = sqlite.lock_connection()?;
+            return Ok(super::accounts::account_inventory(&conn)?
+                .into_values()
+                .filter(|listing| allowed(&listing.account.account_id))
+                .collect());
+        }
+        let mut accounts = self
+            .list_accounts()?
+            .into_iter()
+            .filter(|account| allowed(&account.account_id))
+            .map(|account| AccountListing {
+                account,
+                mailboxes: Vec::new(),
+            })
+            .collect::<Vec<_>>();
+        if include_mailboxes && !accounts.is_empty() {
+            self.fill_mailboxes(&mut accounts)?;
+        }
+        Ok(accounts)
+    }
+
+    fn fill_mailboxes(&self, accounts: &mut [AccountListing]) -> Result<(), MailMcpError> {
+        for (id, url) in self.list_mailboxes()? {
+            if let Some(key) = super::accounts::mailbox_account_id(&url)
+                && let Some(listing) = accounts
+                    .iter_mut()
+                    .find(|item| item.account.account_id == key)
+            {
+                listing
+                    .mailboxes
+                    .push((url, self.count_messages_in_mailbox(id)?));
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn read_search(

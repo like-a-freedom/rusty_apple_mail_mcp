@@ -1,217 +1,195 @@
-use std::path::Path;
+//! Run each configuration scenario with its own HOME and environment.
 
-use std::sync::{LazyLock, Mutex};
-use tempfile::TempDir;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use rusty_apple_mail_mcp::config::{MailConfigBuilder, MailConfigOverrides};
+use rusty_apple_mail_mcp::error::MailMcpError;
 
-static ENV_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+fn isolated(env: &[(&str, &str)], check: impl FnOnce(PathBuf)) {
+    const CHILD: &str = "MAIL_CONFIG_TEST_CHILD";
+    let thread = std::thread::current();
+    let name = thread.name().expect("test name");
+    if std::env::var(CHILD).as_deref() == Ok(name) {
+        let home = PathBuf::from(std::env::var_os("HOME").expect("isolated HOME"));
+        check(home.clone());
+        std::fs::write(home.join("passed"), name).expect("record execution");
+        return;
+    }
+    let home = tempfile::tempdir().expect("test home");
+    let output = Command::new(std::env::current_exe().expect("test binary"))
+        .args(["--exact", name])
+        .env_clear()
+        .env("HOME", home.path())
+        .env(CHILD, name)
+        .envs(env.iter().copied())
+        .output()
+        .expect("run isolated test");
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        std::fs::read_to_string(home.path().join("passed")).expect("test ran"),
+        name
+    );
+}
 
 fn create_db_for_version(base: &Path, version: &str) {
-    let db_dir = base.join(version).join("MailData");
-    std::fs::create_dir_all(&db_dir).expect("mail data dir");
-    std::fs::write(db_dir.join("Envelope Index"), b"sqlite placeholder").expect("db placeholder");
+    let dir = base.join(version).join("MailData");
+    std::fs::create_dir_all(&dir).expect("mail data dir");
+    std::fs::write(dir.join("Envelope Index"), b"sqlite placeholder").expect("db placeholder");
+}
+
+fn yaml(home: &Path, text: &str) {
+    let dir = home.join(".config/rusty_apple_mail_mcp");
+    std::fs::create_dir_all(&dir).expect("config dir");
+    std::fs::write(dir.join("config.yaml"), text).expect("write config");
 }
 
 #[test]
 fn builder_defaults_when_no_env_or_config() {
-    let temp_dir = TempDir::new().expect("temp dir");
-    let mail_directory = temp_dir.path().to_path_buf();
-    create_db_for_version(&mail_directory, "V10");
+    isolated(&[], |home| {
+        let dir = home.join("Library/Mail");
+        create_db_for_version(&dir, "V10");
+        let config = MailConfigBuilder::new().build().expect("defaults");
+        assert_eq!(config.mail_directory, dir);
+        assert_eq!(config.mail_version, "V10");
+        assert!(config.allowed_account_ids().is_none());
+        assert!(config.log_level.is_none());
+    });
+}
 
-    let _guard = ENV_LOCK.lock().expect("env lock");
-    unsafe {
-        std::env::remove_var("APPLE_MAIL_DIR");
-        std::env::remove_var("APPLE_MAIL_VERSION");
-        std::env::remove_var("APPLE_MAIL_ACCOUNT");
-        std::env::remove_var("APPLE_MAIL_LOG_LEVEL");
-        std::env::set_var("HOME", temp_dir.path());
-    }
+const MAIL_ENV: &[(&str, &str)] = &[("APPLE_MAIL_DIR", "~/mail"), ("APPLE_MAIL_VERSION", "V9")];
 
-    let config = MailConfigBuilder::new()
-        .mail_directory(mail_directory.clone())
-        .mail_version("V10".to_string())
-        .build()
-        .expect("config should build");
+#[test]
+fn from_env_uses_env_vars() {
+    isolated(MAIL_ENV, |home| {
+        let dir = home.join("mail");
+        create_db_for_version(&dir, "V9");
+        let config = MailConfigBuilder::new().build().expect("env");
+        assert_eq!(config.mail_directory, dir);
+        assert_eq!(config.mail_version, "V9");
+    });
+}
 
-    assert_eq!(config.mail_directory, mail_directory);
-    assert_eq!(config.mail_version, "V10");
-    assert!(config.allowed_account_ids().is_none());
-    assert!(config.log_level.is_none());
+#[test]
+fn from_env_loads_without_extra_email_configuration() {
+    isolated(&[("APPLE_MAIL_DIR", "~")], |home| {
+        create_db_for_version(&home, "V10");
+        let config = MailConfigBuilder::new()
+            .build()
+            .expect("missing Accounts database");
+        assert_eq!(config.mail_directory, home);
+        assert_eq!(config.mail_version, "V10");
+    });
+}
+
+#[test]
+fn from_overrides_prefers_explicit_values_over_environment() {
+    isolated(MAIL_ENV, |home| {
+        create_db_for_version(&home, "V10");
+        let config = MailConfigBuilder::from_overrides(MailConfigOverrides {
+            mail_directory: Some(home.clone()),
+            mail_version: Some("V10".into()),
+            account: None,
+        })
+        .expect("overrides");
+        assert_eq!(config.mail_directory, home);
+        assert_eq!(config.mail_version, "V10");
+    });
 }
 
 #[test]
 fn builder_env_vars_override_defaults() {
-    let temp_dir = TempDir::new().expect("temp dir");
-    let mail_directory = temp_dir.path().to_path_buf();
-    create_db_for_version(&mail_directory, "V9");
-
-    let _guard = ENV_LOCK.lock().expect("env lock");
-    unsafe {
-        std::env::set_var("APPLE_MAIL_DIR", &mail_directory);
-        std::env::set_var("APPLE_MAIL_VERSION", "V9");
-        std::env::set_var("APPLE_MAIL_LOG_LEVEL", "debug");
-    }
-
-    let config = MailConfigBuilder::new()
-        .build()
-        .expect("config should build");
-
-    assert_eq!(config.mail_directory, mail_directory);
-    assert_eq!(config.mail_version, "V9");
-    assert_eq!(config.log_level.as_deref(), Some("debug"));
-
-    unsafe {
-        std::env::remove_var("APPLE_MAIL_DIR");
-        std::env::remove_var("APPLE_MAIL_VERSION");
-        std::env::remove_var("APPLE_MAIL_LOG_LEVEL");
-    }
+    isolated(
+        &[
+            ("APPLE_MAIL_DIR", "~/mail"),
+            ("APPLE_MAIL_VERSION", "V9"),
+            ("APPLE_MAIL_LOG_LEVEL", "debug"),
+        ],
+        |home| {
+            let dir = home.join("mail");
+            create_db_for_version(&dir, "V9");
+            let config = MailConfigBuilder::new().build().expect("env");
+            assert_eq!(config.mail_directory, dir);
+            assert_eq!(config.mail_version, "V9");
+            assert_eq!(config.log_level.as_deref(), Some("debug"));
+        },
+    );
 }
 
 #[test]
 fn builder_yaml_config_provides_fallback() {
-    let temp_dir = TempDir::new().expect("temp dir");
-    let mail_directory = temp_dir.path().to_path_buf();
-    create_db_for_version(&mail_directory, "V8");
-
-    let config_dir = temp_dir.path().join(".config").join("rusty_apple_mail_mcp");
-    std::fs::create_dir_all(&config_dir).expect("config dir");
-    std::fs::write(
-        config_dir.join("config.yaml"),
-        "apple_mail_version: \"V8\"\nlog_level: \"info\"\n",
-    )
-    .expect("write config");
-
-    let _guard = ENV_LOCK.lock().expect("env lock");
-    unsafe {
-        std::env::remove_var("APPLE_MAIL_DIR");
-        std::env::remove_var("APPLE_MAIL_VERSION");
-        std::env::remove_var("APPLE_MAIL_LOG_LEVEL");
-        std::env::set_var("HOME", temp_dir.path());
-    }
-
-    let config = MailConfigBuilder::new()
-        .mail_directory(mail_directory.clone())
-        .build()
-        .expect("config should build");
-
-    assert_eq!(config.mail_directory, mail_directory);
-    assert_eq!(config.mail_version, "V8");
-    assert_eq!(config.log_level.as_deref(), Some("info"));
+    isolated(&[], |home| {
+        create_db_for_version(&home, "V8");
+        yaml(&home, "apple_mail_version: V8\nlog_level: info\n");
+        let config = MailConfigBuilder::new()
+            .mail_directory(home.clone())
+            .build()
+            .expect("yaml");
+        assert_eq!(config.mail_directory, home);
+        assert_eq!(config.mail_version, "V8");
+        assert_eq!(config.log_level.as_deref(), Some("info"));
+    });
 }
 
 #[test]
 fn builder_cli_overrides_env_overrides_yaml() {
-    let temp_dir = TempDir::new().expect("temp dir");
-    let mail_directory = temp_dir.path().to_path_buf();
-    create_db_for_version(&mail_directory, "V9");
-
-    let config_dir = temp_dir.path().join(".config").join("rusty_apple_mail_mcp");
-    std::fs::create_dir_all(&config_dir).expect("config dir");
-    std::fs::write(
-        config_dir.join("config.yaml"),
-        "apple_mail_version: \"V7\"\n",
-    )
-    .expect("write config");
-
-    let _guard = ENV_LOCK.lock().expect("env lock");
-    unsafe {
-        std::env::set_var("APPLE_MAIL_DIR", &mail_directory);
-        std::env::remove_var("APPLE_MAIL_VERSION");
-        std::env::remove_var("APPLE_MAIL_ACCOUNT");
-        std::env::set_var("HOME", temp_dir.path());
-    }
-
-    let config = MailConfigBuilder::from_overrides(MailConfigOverrides {
-        mail_directory: None,
-        mail_version: Some("V9".to_string()),
-        account: None,
-    })
-    .expect("config should build");
-
-    // CLI wins over env and yaml
-    assert_eq!(config.mail_version, "V9");
-
-    unsafe {
-        std::env::remove_var("APPLE_MAIL_DIR");
-    }
+    isolated(MAIL_ENV, |home| {
+        yaml(&home, "apple_mail_dir: ~/wrong\napple_mail_version: V7\n");
+        let dir = home.join("mail");
+        create_db_for_version(&dir, "V8");
+        let config = MailConfigBuilder::from_overrides(MailConfigOverrides {
+            mail_directory: None,
+            mail_version: Some("V8".into()),
+            account: None,
+        })
+        .expect("overrides");
+        assert_eq!(config.mail_directory, dir);
+        assert_eq!(config.mail_version, "V8");
+    });
 }
 
 #[test]
 fn builder_missing_database_returns_error() {
-    let temp_dir = TempDir::new().expect("temp dir");
-    let mail_directory = temp_dir.path().to_path_buf();
+    isolated(&[], |home| {
+        let result = MailConfigBuilder::new().mail_directory(home).build();
+        std::assert_matches!(result, Err(MailMcpError::DatabaseNotFound { .. }));
+    });
+}
 
-    let _guard = ENV_LOCK.lock().expect("env lock");
-    unsafe {
-        std::env::remove_var("APPLE_MAIL_DIR");
-        std::env::remove_var("APPLE_MAIL_VERSION");
-        std::env::remove_var("APPLE_MAIL_ACCOUNT");
-    }
-
-    let result = MailConfigBuilder::new()
-        .mail_directory(mail_directory)
-        .mail_version("V10".to_string())
-        .build();
-
-    assert!(result.is_err());
+#[test]
+fn explicitly_empty_builder_scope_never_opens_all_accounts() {
+    isolated(&[], |home| {
+        create_db_for_version(&home, "V10");
+        let result = MailConfigBuilder::new()
+            .mail_directory(home)
+            .allowed_accounts(Vec::new())
+            .build();
+        std::assert_matches!(result, Err(MailMcpError::Config(_)));
+    });
 }
 
 #[test]
 fn builder_log_level_from_yaml() {
-    let temp_dir = TempDir::new().expect("temp dir");
-    let mail_directory = temp_dir.path().to_path_buf();
-    create_db_for_version(&mail_directory, "V10");
-
-    let config_dir = temp_dir.path().join(".config").join("rusty_apple_mail_mcp");
-    std::fs::create_dir_all(&config_dir).expect("config dir");
-    std::fs::write(config_dir.join("config.yaml"), "log_level: \"debug\"\n").expect("write config");
-
-    let _guard = ENV_LOCK.lock().expect("env lock");
-    unsafe {
-        std::env::remove_var("APPLE_MAIL_DIR");
-        std::env::remove_var("APPLE_MAIL_VERSION");
-        std::env::remove_var("APPLE_MAIL_ACCOUNT");
-        std::env::remove_var("APPLE_MAIL_LOG_LEVEL");
-        std::env::set_var("HOME", temp_dir.path());
-    }
-
-    let config = MailConfigBuilder::new()
-        .mail_directory(mail_directory)
-        .build()
-        .expect("config should build");
-
-    assert_eq!(config.log_level.as_deref(), Some("debug"));
+    isolated(&[], |home| {
+        create_db_for_version(&home, "V10");
+        yaml(&home, "log_level: debug\n");
+        let config = MailConfigBuilder::new()
+            .mail_directory(home)
+            .build()
+            .expect("yaml");
+        assert_eq!(config.log_level.as_deref(), Some("debug"));
+    });
 }
 
 #[test]
 fn builder_env_log_level_overrides_yaml() {
-    let temp_dir = TempDir::new().expect("temp dir");
-    let mail_directory = temp_dir.path().to_path_buf();
-    create_db_for_version(&mail_directory, "V10");
-
-    let config_dir = temp_dir.path().join(".config").join("rusty_apple_mail_mcp");
-    std::fs::create_dir_all(&config_dir).expect("config dir");
-    std::fs::write(config_dir.join("config.yaml"), "log_level: \"debug\"\n").expect("write config");
-
-    let _guard = ENV_LOCK.lock().expect("env lock");
-    unsafe {
-        std::env::remove_var("APPLE_MAIL_DIR");
-        std::env::remove_var("APPLE_MAIL_VERSION");
-        std::env::remove_var("APPLE_MAIL_ACCOUNT");
-        std::env::set_var("APPLE_MAIL_LOG_LEVEL", "trace");
-        std::env::set_var("HOME", temp_dir.path());
-    }
-
-    let config = MailConfigBuilder::new()
-        .mail_directory(mail_directory)
-        .build()
-        .expect("config should build");
-
-    // Env var wins over yaml
-    assert_eq!(config.log_level.as_deref(), Some("trace"));
-
-    unsafe {
-        std::env::remove_var("APPLE_MAIL_LOG_LEVEL");
-    }
+    isolated(&[("APPLE_MAIL_LOG_LEVEL", "trace")], |home| {
+        create_db_for_version(&home, "V10");
+        yaml(&home, "log_level: debug\n");
+        let config = MailConfigBuilder::new()
+            .mail_directory(home)
+            .build()
+            .expect("env");
+        assert_eq!(config.log_level.as_deref(), Some("trace"));
+    });
 }

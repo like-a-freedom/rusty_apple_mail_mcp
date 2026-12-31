@@ -19,6 +19,23 @@ fn env_text(key: &str) -> Result<Option<String>, MailMcpError> {
         .transpose()
 }
 
+fn account_selectors(
+    explicit: Option<Vec<String>>,
+    from_yaml: Option<String>,
+) -> Result<Vec<String>, MailMcpError> {
+    match explicit {
+        Some(accounts) if accounts.is_empty() => Err(MailMcpError::Config(
+            "Explicit account scope must not be empty".into(),
+        )),
+        Some(accounts) => Ok(accounts),
+        None => {
+            let from_env = env_text("APPLE_MAIL_ACCOUNT")?;
+            let raw = from_env.as_deref().or(from_yaml.as_deref());
+            parse_account_selectors(raw)
+        }
+    }
+}
+
 /// Builder for MailConfig with automatic env var and default resolution.
 #[derive(Debug, Default)]
 pub struct MailConfigBuilder {
@@ -75,16 +92,7 @@ impl MailConfigBuilder {
                 .unwrap_or_else(|| "V10".to_string()),
         };
 
-        let account_selectors: Vec<String> = match self.allowed_accounts {
-            Some(accounts) => accounts,
-            None => {
-                let from_env = env_text("APPLE_MAIL_ACCOUNT")?;
-                let from_yaml = yaml.apple_mail_account;
-                let raw = from_env.as_deref().or(from_yaml.as_deref());
-                parse_account_selectors(raw)?
-            }
-        };
-
+        let account_selectors = account_selectors(self.allowed_accounts, yaml.apple_mail_account)?;
         let log_level = std::env::var("APPLE_MAIL_LOG_LEVEL")
             .ok()
             .or(yaml.log_level);

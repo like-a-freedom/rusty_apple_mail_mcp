@@ -294,9 +294,15 @@ impl PageRequest {
     }
 }
 
-fn validate_params(params: &SearchMessagesInput) -> Result<PageRequest, String> {
+fn validate_filters(params: &SearchMessagesInput) -> Result<(), String> {
     let filters = [
-        ("subject_query", &params.subject_query),
+        (
+            match params.subject_match {
+                SubjectMatch::Literal => "subject_query in literal mode",
+                SubjectMatch::Tokens => "subject_query",
+            },
+            &params.subject_query,
+        ),
         ("date_from", &params.date_from),
         ("date_to", &params.date_to),
         ("sender", &params.sender),
@@ -314,17 +320,16 @@ fn validate_params(params: &SearchMessagesInput) -> Result<PageRequest, String> 
         if let Some(text) = value
             && (text.trim().is_empty() || text.contains('\0'))
         {
-            if name == "subject_query"
-                && params.subject_match == SubjectMatch::Literal
-                && text.trim().is_empty()
-            {
-                continue;
-            }
             return Err(format!(
                 "{name} must be non-blank and contain no NUL characters."
             ));
         }
     }
+    Ok(())
+}
+
+fn validate_params(params: &SearchMessagesInput) -> Result<PageRequest, String> {
+    validate_filters(params)?;
     if !(1..=100).contains(&params.limit) {
         return Err(format!(
             "limit must be between 1 and 100, got {}. Use offset to paginate beyond 100 results",
@@ -833,6 +838,41 @@ mod tests {
         fn as_any(&self) -> &dyn std::any::Any {
             &self.inner
         }
+    }
+
+    #[test]
+    fn default_count_detects_a_repository_that_repeats_a_full_page() {
+        let repo = OffsetBlindRepo {
+            inner: FakeMailRepository::default(),
+        };
+        for rowid in 1..=201 {
+            repo.inner.messages.lock().expect("messages").insert(
+                rowid,
+                MessageRow {
+                    rowid,
+                    subject: None,
+                    sender: None,
+                    mailbox_url: None,
+                    date_sent: None,
+                    date_received: Some(0),
+                    message_id: None,
+                    global_message_id: None,
+                    message_id_header: None,
+                },
+            );
+        }
+        let params = SearchParams {
+            offset: 20,
+            limit: 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            repo.inner
+                .count_messages_matching(&params, None)
+                .expect("all pages"),
+            201
+        );
+        assert!(repo.count_messages_matching(&params, None).is_err());
     }
 
     #[tokio::test]

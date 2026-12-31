@@ -7,8 +7,6 @@ use rusqlite::Connection;
 use crate::domain::MailboxUrl;
 use crate::error::MailMcpError;
 
-use super::mailboxes::{count_messages_in_mailbox, list_mailboxes};
-
 /// Aggregated account information derived from mailbox URL prefixes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountRow {
@@ -28,30 +26,50 @@ pub struct AccountRow {
 ///
 /// Returns [`MailMcpError::Sqlite`] if the query fails.
 pub fn list_accounts(conn: &Connection) -> Result<Vec<AccountRow>, MailMcpError> {
-    let mailboxes = list_mailboxes(conn)?;
-    let mut grouped: BTreeMap<String, (String, i64, i64)> = BTreeMap::new();
-
-    for (mailbox_id, url) in mailboxes {
-        if let Some(account_id) = mailbox_account_id(&url) {
-            let account_type = mailbox_scheme(&url).unwrap_or_else(|| "unknown".to_string());
-            let message_count = count_messages_in_mailbox(conn, mailbox_id)?;
-            let entry = grouped.entry(account_id).or_insert((account_type, 0, 0));
-            entry.1 += 1;
-            entry.2 += message_count;
-        }
-    }
-
-    Ok(grouped
-        .into_iter()
-        .map(
-            |(account_id, (account_type, mailbox_count, message_count))| AccountRow {
-                account_id,
-                account_type,
-                mailbox_count,
-                message_count,
-            },
-        )
+    Ok(account_inventory(conn)?
+        .into_values()
+        .map(|listing| listing.account)
         .collect())
+}
+
+pub(crate) struct AccountListing {
+    pub account: AccountRow,
+    pub mailboxes: Vec<(String, i64)>,
+}
+
+pub(super) fn account_inventory(
+    conn: &Connection,
+) -> Result<BTreeMap<String, AccountListing>, MailMcpError> {
+    // One statement keeps account totals consistent with the returned mailbox
+    // details, including empty mailboxes during a concurrent Mail sync.
+    let mut statement = conn.prepare(
+        "SELECT mb.url, COUNT(m.ROWID)
+         FROM mailboxes mb LEFT JOIN messages m ON m.mailbox = mb.ROWID
+         GROUP BY mb.ROWID ORDER BY mb.url, mb.ROWID",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+    })?;
+    let mut grouped = BTreeMap::new();
+    for row in rows {
+        let (url, count) = row?;
+        let Some(id) = mailbox_account_id(&url) else {
+            continue;
+        };
+        let listing = grouped.entry(id).or_insert_with_key(|id| AccountListing {
+            account: AccountRow {
+                account_id: id.to_owned(),
+                account_type: mailbox_scheme(&url).unwrap_or_default(),
+                mailbox_count: 0,
+                message_count: 0,
+            },
+            mailboxes: Vec::new(),
+        });
+        listing.account.mailbox_count += 1;
+        listing.account.message_count += count;
+        listing.mailboxes.push((url, count));
+    }
+    Ok(grouped)
 }
 
 /// Derive an account identifier from a mailbox URL, for example `ews://account-id`.

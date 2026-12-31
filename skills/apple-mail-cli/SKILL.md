@@ -37,7 +37,9 @@ Scope is the startup allowlist and applies to every later call. Pass it with
 top-level `--account` is a deprecated alias of the same thing. The `--account` flag on `search`
 filters a single call; Scope applies to all of them.
 
-Run `list-accounts` before you use any account ID or mailbox name. Use the exact case of the canonical
+Run `list-accounts` before using an account ID or mailbox name. Add `--include-mailboxes`
+for account and mailbox counts from the same snapshot, including empty mailboxes.
+Use the exact case of the canonical
 `account_id` for `search --account` when names or email addresses are unavailable.
 
 Done when: Scope and Filter stay distinct, and every account or mailbox selector came from
@@ -109,7 +111,7 @@ closed, or reported with its extraction limitation.
 
 ## 6. Interpret failures
 
-Success prints one JSON document on stdout and exits `0`. A failure prints nothing on stdout, writes
+Mail commands print one JSON document on stdout and exit `0` on success. A failure prints nothing on stdout, writes
 a JSON error as the last stderr line, and exits non-zero.
 
 Read the process contract before you decide whether to retry, fix the request, or report a gap.

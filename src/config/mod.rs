@@ -82,10 +82,7 @@ impl MailConfig {
 mod tests {
     use super::*;
     use crate::accounts::AccountMetadata;
-    use std::sync::{LazyLock, Mutex};
     use tempfile::TempDir;
-
-    static ENV_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
     fn make_valid_config_inputs() -> (TempDir, PathBuf, String) {
         let temp_dir = TempDir::new().expect("temp dir");
@@ -107,78 +104,6 @@ mod tests {
         assert!(db.ends_with("Envelope Index"));
         assert!(db.to_str().unwrap().contains("V10"));
         assert!(cfg.allowed_account_ids().is_none());
-    }
-
-    #[test]
-    fn from_env_uses_env_vars() {
-        let _guard = ENV_LOCK.lock().expect("env lock");
-        let (temp_dir, mail_directory, _mail_version) = make_valid_config_inputs();
-        unsafe {
-            std::env::set_var("APPLE_MAIL_DIR", &mail_directory);
-            std::env::set_var("APPLE_MAIL_VERSION", "V9");
-            std::env::set_var("HOME", temp_dir.path());
-            let accounts_dir = temp_dir.path().join("Library").join("Accounts");
-            std::fs::create_dir_all(&accounts_dir).expect("accounts dir");
-            std::fs::write(accounts_dir.join("Accounts4.sqlite"), b"")
-                .expect("accounts db placeholder");
-        }
-        let v9_db_dir = mail_directory.join("V9").join("MailData");
-        std::fs::create_dir_all(&v9_db_dir).expect("mail data dir");
-        std::fs::write(v9_db_dir.join("Envelope Index"), b"sqlite placeholder")
-            .expect("db placeholder");
-        let cfg = MailConfigBuilder::new().build().unwrap();
-        assert_eq!(cfg.mail_version, "V9");
-        assert_eq!(cfg.mail_directory, mail_directory);
-    }
-
-    #[test]
-    fn from_env_loads_without_extra_email_configuration() {
-        let _guard = ENV_LOCK.lock().expect("env lock");
-        let (temp_dir, mail_directory, _mail_version) = make_valid_config_inputs();
-        unsafe {
-            std::env::set_var("APPLE_MAIL_DIR", &mail_directory);
-            std::env::set_var("APPLE_MAIL_VERSION", "V10");
-            std::env::set_var("HOME", temp_dir.path());
-            let accounts_dir = temp_dir.path().join("Library").join("Accounts");
-            std::fs::create_dir_all(&accounts_dir).expect("accounts dir");
-            std::fs::write(accounts_dir.join("Accounts4.sqlite"), b"")
-                .expect("accounts db placeholder");
-        }
-
-        let cfg = MailConfigBuilder::new()
-            .build()
-            .expect("config should load without extra email config");
-        assert_eq!(cfg.mail_version, "V10");
-        assert_eq!(cfg.mail_directory, mail_directory);
-    }
-
-    #[test]
-    fn from_overrides_prefers_explicit_values_over_environment() {
-        let _guard = ENV_LOCK.lock().expect("env lock");
-        let (env_temp_dir, env_mail_directory, _mail_version) = make_valid_config_inputs();
-        let (_override_temp_dir, override_mail_directory, override_mail_version) =
-            make_valid_config_inputs();
-
-        unsafe {
-            std::env::set_var("APPLE_MAIL_DIR", &env_mail_directory);
-            std::env::set_var("APPLE_MAIL_VERSION", "V9");
-            std::env::set_var("HOME", env_temp_dir.path());
-
-            let accounts_dir = env_temp_dir.path().join("Library").join("Accounts");
-            std::fs::create_dir_all(&accounts_dir).expect("accounts dir");
-            std::fs::write(accounts_dir.join("Accounts4.sqlite"), b"")
-                .expect("accounts db placeholder");
-        }
-
-        let override_config = MailConfigBuilder::from_overrides(MailConfigOverrides {
-            mail_directory: Some(override_mail_directory.clone()),
-            mail_version: Some(override_mail_version.clone()),
-            account: None,
-        })
-        .expect("overrides should win");
-
-        assert_eq!(override_config.mail_directory, override_mail_directory);
-        assert_eq!(override_config.mail_version, override_mail_version);
     }
 
     #[test]
