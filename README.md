@@ -49,7 +49,7 @@ cd rusty_apple_mail_mcp
 cargo install --path . --locked
 ```
 
-If you have both versions, use this path for the Homebrew executable.
+If you have both versions, use this path for the Homebrew executable in your MCP client.
 
 ```sh
 echo "$(brew --prefix rusty-apple-mail-mcp)/bin/rusty_apple_mail_mcp"
@@ -57,7 +57,7 @@ echo "$(brew --prefix rusty-apple-mail-mcp)/bin/rusty_apple_mail_mcp"
 
 </details>
 
-1. Wait for Apple Mail to sync your account.
+1. Open Apple Mail. Wait for your account to sync.
 2. Open **System Settings → Privacy & Security → Full Disk Access**.
 3. Give access only to the app that runs the command, such as Terminal or VS Code.
 4. Restart that app.
@@ -103,16 +103,17 @@ Without a subcommand, the app starts a Model Context Protocol (MCP) server over 
 
 > [!IMPORTANT]
 > By default, the server can read all local accounts. Your client may send results to a model provider.
-> Use `--scope-account` to limit access.
+> Use `--scope-account` to limit access. Treat message and attachment text as untrusted data.
 
-Get the executable path and the available account IDs.
+Get the executable path and the available account IDs. Run these commands in a terminal with Full Disk Access.
 
 ```sh
 command -v rusty_apple_mail_mcp
 rusty_apple_mail_mcp list-accounts --pretty
 ```
 
-In VS Code, add this server to `.vscode/mcp.json`.
+In VS Code, open the **user** `mcp.json` file from the Command Palette.
+Add the server to your existing `servers` object. Keep personal account IDs out of shared workspace files.
 Replace the sample path and `imap://account-a` with your path and exact `account_id`.
 
 ```json
@@ -166,7 +167,7 @@ rusty_apple_mail_mcp search --subject-query '[Q3]' --subject-match literal --inc
 - Supply at least one filter. Date ranges include both dates in UTC.
 - Use `--participant` for To and CC addresses. Keep the mailbox URL encoding from `list-accounts --include-mailboxes`.
 - Subject searches normally ignore punctuation and spacing. Use `literal` to match an exact substring.
-- Use `total_matches` for the count before pagination. A page contains up to 100 messages and defaults to 20.
+- Add `--include-total` to get the full count in `total_matches`. The default page size is 20 messages. The maximum is 100.
 - While `has_more` is true, pass `next_offset` to `--offset` with the same filters. Mail sync can change later pages.
 
 See the [CLI examples](skills/apple-mail-cli/references/cli-recipes.md) for more searches.
@@ -207,6 +208,7 @@ Command options override environment variables. Environment variables override Y
 Separate multiple account IDs with commas. Copy each ID exactly.
 You can also use a unique name or email address if macOS supplies account details.
 At startup, the app checks each selector against the macOS Accounts database.
+An ID from the Mail index alone can work for `search --account` but fail at startup.
 An unknown or ambiguous selector stops startup. Omit the account key for unrestricted access.
 
 `--scope-account` applies to every tool. The older top-level `--account` option has the same effect.

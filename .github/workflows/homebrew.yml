@@ -19,7 +19,9 @@ on:
 permissions:
   contents: read
 
-concurrency: apple-mail-formula
+concurrency:
+  group: apple-mail-formula
+  queue: max
 
 jobs:
   publish:
