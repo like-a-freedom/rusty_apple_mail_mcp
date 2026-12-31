@@ -12,6 +12,7 @@ pub mod parser;
 pub mod pdf;
 pub mod pptx;
 pub(crate) mod revision;
+mod scoped_file;
 pub mod xlsx;
 
 pub use attachment_store::{AttachmentStore, FakeAttachmentStore};

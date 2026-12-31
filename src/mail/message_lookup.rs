@@ -137,9 +137,7 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn headerless_match_cannot_be_redirected_after_lookup() {
+    fn headerless_file() -> (TempDir, std::path::PathBuf, LocatedMessage) {
         let home = TempDir::new().expect("home");
         let config = make_test_config(&home, None);
         let repo = repo_with_message(Some("imap://a/INBOX".into()));
@@ -154,9 +152,42 @@ mod tests {
         let file = locate_message_file(&locator, &config, &row)
             .expect("locate")
             .expect("found");
+        (home, path, file)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn in_place_rewrite_with_restored_mtime_invalidates_headerless_lookup() {
+        let (_home, path, file) = headerless_file();
+        let original = path.metadata().expect("before").modified().expect("mtime");
+        let text = "Content-Type: text/plain\n\nLeak";
+        fs::write(&path, format!("{}\n{text}", text.len())).expect("rewrite");
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .expect("open")
+            .set_modified(original)
+            .expect("restore mtime");
+        let read = crate::mail::parser::read_revision(&file, crate::mail::parser::Payloads::Body);
+        std::assert_matches!(read, Err(MailMcpError::Validation(_)));
+    }
+
+    #[test]
+    fn removed_after_lookup_is_a_missing_body() {
+        let (_home, path, file) = headerless_file();
+        fs::remove_file(path).expect("simulate removal");
+        let read = crate::mail::parser::read_revision(&file, crate::mail::parser::Payloads::Body);
+        std::assert_matches!(read, Err(MailMcpError::BodyFileNotFound { .. }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn headerless_match_cannot_be_redirected_after_lookup() {
+        let (home, path, file) = headerless_file();
+        let dir = path.parent().expect("messages");
         let renamed = home.path().join("moved");
-        fs::rename(&dir, &renamed).expect("move");
-        std::os::unix::fs::symlink(&renamed, &dir).expect("redirect");
+        fs::rename(dir, &renamed).expect("move");
+        std::os::unix::fs::symlink(&renamed, dir).expect("redirect");
         assert!(
             crate::mail::parser::read_revision(&file, crate::mail::parser::Payloads::Body).is_err()
         );

@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use mail_parser::MessageParser;
 use walkdir::WalkDir;
 
+use super::scoped_file::{ScopedFile, check_local_file_tree};
 use crate::domain::AttachmentMeta;
 use crate::error::MailMcpError;
 
@@ -85,16 +86,19 @@ pub(crate) const MAX_EXTERNAL_ATTACHMENT_BYTES: u64 = 256 * 1024 * 1024;
 /// Returns [`MailMcpError::BodyFileNotFound`] when the file is missing and
 /// [`MailMcpError::Validation`] when the file exceeds `max_bytes`.
 fn read_file_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, MailMcpError> {
-    let file = fs::File::open(path).map_err(|error| {
-        if error.kind() == std::io::ErrorKind::NotFound {
+    let file = fs::File::open(path).map_err(|error| classify_file_error(path, error.into()))?;
+    read_bounded(file, max_bytes)?.ok_or_else(|| too_large(max_bytes))
+}
+
+fn classify_file_error(path: &Path, error: MailMcpError) -> MailMcpError {
+    match error {
+        MailMcpError::Io(err) if err.kind() == std::io::ErrorKind::NotFound => {
             MailMcpError::BodyFileNotFound {
                 path: path.to_owned(),
             }
-        } else {
-            MailMcpError::Io(error)
         }
-    })?;
-    read_bounded(file, max_bytes)?.ok_or_else(|| too_large(max_bytes))
+        other => other,
+    }
 }
 
 fn too_large(max_bytes: u64) -> MailMcpError {
@@ -157,14 +161,11 @@ pub(crate) fn read_parts(
 ) -> Result<Option<(MessageParts, String)>, MailMcpError> {
     use super::revision::file_source_revision;
     let path = located.path();
-    let changed =
-        || MailMcpError::Validation("Message changed while reading. Restart at offset 0.".into());
-    located
-        .unchanged(&path.symlink_metadata()?)?
-        .ok_or_else(changed)?;
-    let file = fs::File::open(path)?;
+    let file = located
+        .file
+        .open()
+        .map_err(|error| classify_file_error(path, error))?;
     let metadata = file.metadata()?;
-    located.unchanged(&metadata)?.ok_or_else(changed)?;
     let source = file_source_revision(&metadata, "v2")?;
     let Some(bytes) = read_bounded(file, MAX_EMLX_BYTES)? else {
         return Ok(None);
@@ -182,8 +183,9 @@ pub(crate) fn read_parts(
     }
     let parsed = parse_message(message, path, payloads)?;
     located
-        .unchanged(&path.symlink_metadata()?)?
-        .ok_or_else(changed)?;
+        .file
+        .verify()
+        .map_err(|error| classify_file_error(path, error))?;
     Ok(Some((parsed, source)))
 }
 
@@ -300,11 +302,13 @@ fn attachment_name_counts(message: &mail_parser::Message<'_>) -> HashMap<String,
     names
 }
 
+type ExternalFiles = HashMap<String, Option<ScopedFile>>;
+
 fn external_path<'a>(
     path: &Path,
     name: Option<&str>,
-    files: &'a mut Option<HashMap<String, Option<PathBuf>>>,
-) -> std::io::Result<Option<&'a Path>> {
+    files: &'a mut Option<ExternalFiles>,
+) -> std::io::Result<Option<&'a ScopedFile>> {
     let Some(name) = name else { return Ok(None) };
     if files.is_none() {
         *files = Some(external_files(path)?);
@@ -312,11 +316,11 @@ fn external_path<'a>(
     Ok(files
         .as_ref()
         .and_then(|index| index.get(name))
-        .and_then(Option::as_deref))
+        .and_then(Option::as_ref))
 }
 
 fn resolve_attachment_payload(
-    external_path: Option<&Path>,
+    external_path: Option<&ScopedFile>,
     embedded_bytes: &[u8],
     include_attachment_content: bool,
 ) -> Result<(u64, Option<Vec<u8>>), MailMcpError> {
@@ -326,20 +330,23 @@ fn resolve_attachment_payload(
             include_attachment_content.then(|| embedded_bytes.to_vec()),
         ));
     }
-    let Some(path) = external_path else {
+    let Some(selected) = external_path else {
         return Ok((0, None));
     };
-    let size = fs::metadata(path)?.len();
+    let size = selected.len();
     if !include_attachment_content || size > MAX_EXTERNAL_ATTACHMENT_BYTES {
+        selected.verify()?;
         return Ok((size, None));
     }
-    let bytes = read_file_bounded(path, MAX_EXTERNAL_ATTACHMENT_BYTES)?;
+    let bytes = read_bounded(selected.open()?, MAX_EXTERNAL_ATTACHMENT_BYTES)?
+        .ok_or_else(|| too_large(MAX_EXTERNAL_ATTACHMENT_BYTES))?;
+    selected.verify()?;
     Ok((bytes.len() as u64, Some(bytes)))
 }
 
 // Mail may number attachment directories by MIME part or by attachment.
 // Require one matching filename on each side, even for an exact numeric path.
-fn external_files(emlx_path: &Path) -> std::io::Result<HashMap<String, Option<PathBuf>>> {
+fn external_files(emlx_path: &Path) -> std::io::Result<ExternalFiles> {
     let mut files = HashMap::new();
     let Some(dir) = external_attachments_message_dir(emlx_path) else {
         return Ok(files);
@@ -347,19 +354,20 @@ fn external_files(emlx_path: &Path) -> std::io::Result<HashMap<String, Option<Pa
     let Some(root) = dir.parent().and_then(Path::parent) else {
         return Ok(files);
     };
-    if !dir.try_exists()? || !crate::mail::locator::check_local_file_tree(root, &dir)? {
+    if !dir.try_exists()? || !check_local_file_tree(root, &dir)? {
         return Ok(files);
     }
     for entry in WalkDir::new(&dir) {
         let entry = entry.map_err(std::io::Error::from)?;
         if entry.file_type().is_file()
-            && crate::mail::locator::check_local_file_tree(root, entry.path())?
+            && check_local_file_tree(root, entry.path())?
             && let Some(name) = entry.file_name().to_str()
         {
+            let file = ScopedFile::new(root, entry.path(), entry.path().symlink_metadata()?);
             files
                 .entry(name.to_owned())
                 .and_modify(|candidate| *candidate = None)
-                .or_insert_with(|| Some(entry.into_path()));
+                .or_insert(Some(file));
         }
     }
     Ok(files)
@@ -754,7 +762,7 @@ Hello, World!
     fn disappearing_candidate_cannot_be_treated_as_a_successful_uniqueness_check() {
         let home = TempDir::new().unwrap();
         let path = home.path().join("notes.txt");
-        let err = crate::mail::locator::check_local_file_tree(home.path(), &path).unwrap_err();
+        let err = check_local_file_tree(home.path(), &path).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
     }
 
@@ -940,11 +948,28 @@ Hello, World!
         fs::write(dir.join("notes.txt"), "a").expect("first");
         fs::write(dir.join("2/a/b/c/notes.txt"), "b").expect("second");
         let files = external_files(&home.path().join("Messages/1.emlx")).expect("walk");
-        assert_eq!(files.get("notes.txt"), Some(&None));
+        std::assert_matches!(files.get("notes.txt"), Some(None));
         assert!(
             external_files(&home.path().join("Messages/.emlx"))
                 .expect("bad stem")
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn external_replacement_after_enumeration_is_never_delivered() {
+        let home = tempfile::TempDir::new().expect("home");
+        let path = home.path().join("Attachments/1/1/item.txt");
+        fs::create_dir_all(path.parent().expect("parent")).expect("attachments");
+        fs::write(&path, "original").expect("initial");
+        let emlx = home.path().join("Messages/1.emlx");
+        let mut files = None;
+        let candidate = external_path(&emlx, Some("item.txt"), &mut files).expect("scan");
+        assert!(candidate.is_some());
+        let other = home.path().join("other");
+        fs::write(&other, "new data").expect("other");
+        fs::rename(&other, path).expect("replace");
+        let result = resolve_attachment_payload(candidate, &[], true);
+        std::assert_matches!(result, Err(MailMcpError::Validation(_)));
     }
 }

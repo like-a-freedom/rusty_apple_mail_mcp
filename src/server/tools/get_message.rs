@@ -296,7 +296,13 @@ fn deliver_parts(
             result.attachments = raw_attachments_to_meta(request.id, &items);
             false
         }
-        Err(MailMcpError::Io(_) | MailMcpError::BodyFileNotFound { .. }) => true,
+        // The summary is optional. A changed external file invalidates its metadata
+        // independently of the already verified EMLX and its body revision.
+        Err(
+            MailMcpError::Io(_)
+            | MailMcpError::BodyFileNotFound { .. }
+            | MailMcpError::Validation(_),
+        ) => true,
         Err(error) => return Err(error),
     };
     let mut response = match request.body {
@@ -858,5 +864,34 @@ mod tests {
             json.contains("\"cc\""),
             "nonempty cc should be present: {json}"
         );
+    }
+
+    #[test]
+    fn replaced_attachment_during_summary_keeps_the_checked_body() {
+        let (_home, repo) = make_test_repo();
+        let row = repo.get_message(1).expect("row").expect("present");
+        let read = crate::db::MessageRead {
+            row,
+            recipients: Vec::new(),
+        };
+        let result = metadata(&repo, read).expect("metadata");
+        let request = MessageRequest {
+            id: 1,
+            body: Some(WindowRequest::new(0, 4, None).expect("body request")),
+            payloads: Payloads::Metadata,
+        };
+        let parts = MessageParts {
+            body_text: Some("Body text".into()),
+            body_html: None,
+            attachments: Err(MailMcpError::Validation("Attachment changed".into())),
+        };
+        let response = deliver_parts(result, request, parts, "revision").expect("partial body");
+        assert_eq!(response.outcome, ResponseOutcome::Partial);
+        assert_eq!(
+            response.message.expect("message").body.as_deref(),
+            Some("Body")
+        );
+        assert_eq!(response.window.expect("window").next_offset, Some(4));
+        assert!(response.guidance.expect("advice").contains("attachment"));
     }
 }

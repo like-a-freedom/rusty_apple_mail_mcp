@@ -109,7 +109,8 @@ with `complete: true` and no next offset. Report the limitation and stop paging.
 PPTX text follows presentation order and excludes unreferenced slides. The XML budget is 32 MiB.
 For XLSX only `xl/worksheets/sheet1.xml` is extracted. It can differ from the first visible sheet.
 External filenames must be unique in both the message and its entire attachment tree.
-If the attachment changes during paging, restart at offset 0 even if extraction now fails.
+If an attachment changes during lookup or paging, discard previous windows and
+restart at offset 0 after Mail finishes syncing, even if extraction now fails.
 Report ambiguous files as unavailable.
 
 Done when: every attachment you cite is complete for delivery, partial with its continuation
