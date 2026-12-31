@@ -110,7 +110,8 @@ Done when: no claim rests on a partial window you have not closed.
 ## 5. Read attachment windows
 
 Attachment IDs come from `get-message` output and look like `{message_id}:{index}`. Pass one to
-`get-attachment`.
+`get-attachment`. Use a revision only with the same attachment ID and representation.
+If extraction returns no window, report the limitation. A nonzero offset cannot resume it.
 
 `window.complete` describes delivery. The extracted text can still be lossy, so read
 `window.extraction_limitations` separately. A PDF, PPTX or XLSX can return `partial`

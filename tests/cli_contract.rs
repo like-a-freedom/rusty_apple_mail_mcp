@@ -2234,3 +2234,63 @@ fn scoped_message_ignores_hard_link_to_another_account() {
     assert_eq!(preview["messages"][0]["id"], "1");
     assert!(preview["messages"][0]["body_preview"].is_null());
 }
+
+fn identical_attachment_fixture() -> TempDir {
+    let (home, config) = make_test_config();
+    let mut email = String::from(
+        "Message-ID: <msg1@mail>\nContent-Type: multipart/mixed; boundary=b\n\n--b\nContent-Type: text/plain\n\nBody\n",
+    );
+    for (n, mime) in [
+        "text/plain",
+        "text/html",
+        "text/plain",
+        "application/octet-stream",
+    ]
+    .iter()
+    .enumerate()
+    {
+        email.push_str(&format!("--b\nContent-Type: {mime}\nContent-Disposition: attachment; filename=item{n}.txt\n\n<b>same content</b>\n"));
+    }
+    email.push_str("--b--\n");
+    seed_emlx_in_account(&config, "account-a", "INBOX", 1, &email);
+    home
+}
+
+fn read_fixture_attachment(home: &TempDir, id: &str, extra: &[&str]) -> std::process::Output {
+    let mut args = vec!["get-attachment", "--message-id", "1", "--attachment-id", id];
+    args.extend_from_slice(extra);
+    accounts_cli(home.path(), &args)
+}
+
+#[test]
+fn continuation_cannot_cross_between_attachments_with_identical_bytes() {
+    let home = identical_attachment_fixture();
+    let first = read_fixture_attachment(&home, "1:0", &["--limit", "3"]);
+    let page: serde_json::Value = serde_json::from_slice(&first.stdout).expect("first");
+    assert_eq!(page["window"]["next_offset"], 3);
+    let revision = page["window"]["source_revision"]
+        .as_str()
+        .expect("revision");
+    let flags = ["--offset", "3", "--source-revision", revision];
+    let resumed = read_fixture_attachment(&home, "1:0", &flags);
+    assert!(resumed.status.success(), "{resumed:?}");
+    for other in ["1:1", "1:2"] {
+        let result = read_fixture_attachment(&home, other, &flags);
+        assert_eq!(result.status.code(), Some(2), "{result:?}");
+        assert!(result.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("revision mismatch"));
+    }
+}
+
+#[test]
+fn unavailable_extraction_has_no_valid_nonzero_offset() {
+    let home = identical_attachment_fixture();
+    let first = read_fixture_attachment(&home, "1:3", &[]);
+    let value: serde_json::Value = serde_json::from_slice(&first.stdout).expect("first");
+    assert_eq!(value["outcome"], "partial");
+    assert!(value["window"].is_null());
+    let result = read_fixture_attachment(&home, "1:3", &["--offset", "1"]);
+    assert_eq!(result.status.code(), Some(2), "{result:?}");
+    assert!(result.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("offset 0"));
+}

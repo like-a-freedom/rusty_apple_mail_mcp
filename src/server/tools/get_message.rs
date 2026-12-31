@@ -212,10 +212,8 @@ fn unavailable(
     request: Option<WindowRequest<'_>>,
     guidance: &str,
 ) -> Result<GetMessageResponse, MailMcpError> {
-    if request.is_some_and(WindowRequest::is_continuation) {
-        return Err(MailMcpError::Validation(
-            "Source revision mismatch. Body unavailable. Restart at offset 0.".into(),
-        ));
+    if let Some(request) = request {
+        request.check_unavailable("Body")?;
     }
     Ok(GetMessageResponse::partial(result, guidance))
 }
@@ -335,7 +333,12 @@ fn deliver_body(
         }
         (None, None) => return Ok(without_body(result)),
     };
-    let revision = crate::mail::revision::payload_revision(text.as_bytes(), source);
+    let revision = crate::mail::revision::payload_revision(
+        text.as_bytes(),
+        source,
+        &result.id,
+        representation,
+    );
     let (content, window) = request.deliver(&text, &revision, (representation, None))?;
     result.body = Some(content);
     if let Some(offset) = window.next_offset {

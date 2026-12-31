@@ -114,7 +114,7 @@ fn extract_attachment(
         mime_type: raw.mime_type,
         size_bytes: raw.size_bytes,
     };
-    let revision = payload_revision(&bytes, source);
+    let revision = payload_revision(&bytes, source, &meta.id, &meta.mime_type);
     let result = match extract_text(&bytes, &meta.mime_type) {
         Ok(text) => AttachmentContent::extracted(meta, text, "extracted"),
         Err(error) => AttachmentContent::not_available(meta, error.to_string()),

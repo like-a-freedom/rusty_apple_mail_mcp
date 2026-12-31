@@ -42,8 +42,14 @@ impl<'a> WindowRequest<'a> {
         self.offset != 0 || self.expected.is_some()
     }
 
-    pub(crate) fn check(self, revision: &str) -> Result<(), DeliveryError> {
-        check_revision(revision, self.expected.unwrap_or(revision))
+    /// Missing text has no valid continuation, even when no revision was supplied.
+    pub(crate) fn check_unavailable(self, content: &str) -> Result<(), MailMcpError> {
+        if self.is_continuation() {
+            return Err(MailMcpError::Validation(format!(
+                "Source revision mismatch. {content} unavailable. Restart at offset 0."
+            )));
+        }
+        Ok(())
     }
 
     pub(crate) fn deliver(

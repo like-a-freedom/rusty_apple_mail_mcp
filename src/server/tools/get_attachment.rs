@@ -134,7 +134,7 @@ pub fn get_attachment_content_with_conn(
         extraction_method: attachment.extraction_method,
     };
     let Some(text) = attachment.content else {
-        request.check(&revision)?;
+        request.check_unavailable("Attachment text")?;
         let reason = result
             .extraction_method
             .as_deref()

@@ -166,7 +166,7 @@ pub(crate) fn read_parts(
         .open()
         .map_err(|error| classify_file_error(path, error))?;
     let metadata = file.metadata()?;
-    let source = file_source_revision(&metadata, "v2")?;
+    let source = file_source_revision(&metadata, "v3")?;
     let Some(bytes) = read_bounded(file, MAX_EMLX_BYTES)? else {
         return Ok(None);
     };
