@@ -571,7 +571,7 @@ impl Search {
         let hydration = Hydration {
             config,
             locator,
-            epoch: repo.detect_epoch_offset()?,
+            epoch: read.epoch,
             preview: self.input.include_body_preview,
         };
         let messages = rows

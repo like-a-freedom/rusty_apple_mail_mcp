@@ -191,14 +191,19 @@ impl<'a> EmlxLocator<'a> {
         mode: LookupMode,
     ) -> std::io::Result<Option<LocatedMessage>> {
         // A newly downloaded exact row wins over a cached header-only match.
-        let numbered = request.ids.iter().flat_map(|id| {
+        let direct_ids = match mode {
+            LookupMode::CachedHints => &request.ids[..],
+            // Do not commit to a weaker hint before a full scan for the exact row.
+            LookupMode::Quick | LookupMode::Full => &request.ids[..1],
+        };
+        let numbered = direct_ids.iter().flat_map(|id| {
             find_candidate_in_mailbox_dir(dir, id)
                 .into_iter()
                 .chain(self.registry.lookup_mailbox_by_stem(dir, id))
         });
         let cached_path = self.registry.get_valid_path(&request.key).filter(|path| {
             super::parser::emlx_message_storage_id(path)
-                .is_some_and(|stem| request.ids.iter().any(|id| id == stem))
+                .is_some_and(|stem| direct_ids.iter().any(|id| id == stem))
         });
         // The public hints-only helper can return a cached path. Production previews
         // require a numeric match because they cannot recheck mailbox-wide uniqueness.
@@ -521,9 +526,12 @@ fn find_candidate_in_mailbox_dir(mailbox_dir: &Path, id: &str) -> Option<PathBuf
             {
                 return Some(path);
             }
-            storage_children(&data)
-                .flat_map(|level| storage_children(&level))
-                .find_map(|bucket| probe(&bucket))
+            probe(&data).or_else(|| {
+                storage_children(&data).find_map(|level| {
+                    probe(&level)
+                        .or_else(|| storage_children(&level).find_map(|bucket| probe(&bucket)))
+                })
+            })
         })
     })
 }

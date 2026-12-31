@@ -1567,6 +1567,42 @@ mod mcp_stdio {
     }
 
     #[test]
+    fn dates_recover_when_a_newer_sample_disambiguates_the_epoch() {
+        let mail = seed_mail();
+        let writer = make_test_db(&mail.0.path().join("V10/MailData/Envelope Index"));
+        writer
+            .execute(
+                "UPDATE messages SET date_sent=1104537600, date_received=1104537600",
+                [],
+            )
+            .expect("old mail");
+        let mut server = Session::with_mail(mail);
+        let first = server.request(
+            "tools/call",
+            json!({"name":"get_message","arguments":{"message_id":"1"}}),
+        );
+        assert_eq!(first["result"]["structuredContent"]["message"]["id"], "1");
+        writer
+            .execute(
+                "UPDATE messages SET date_sent=1726358400,date_received=1726358400 WHERE ROWID=2",
+                [],
+            )
+            .expect("recent mail");
+        let page = server.request("tools/call",json!({"name":"search_messages","arguments":{"date_from":"2024-09-15","date_to":"2024-09-15","include_total":true}}));
+        let content = &page["result"]["structuredContent"];
+        assert_eq!(content["total_matches"], 1);
+        assert_eq!(content["messages"][0]["date_sent"], "2024-09-15T00:00Z");
+        let detail = server.request(
+            "tools/call",
+            json!({"name":"get_message","arguments":{"message_id":"1"}}),
+        );
+        assert_eq!(
+            detail["result"]["structuredContent"]["message"]["date_received"],
+            "2005-01-01T00:00Z"
+        );
+    }
+
+    #[test]
     fn unscoped_account_filter_uses_discovery_metadata_over_stdio() {
         let mut server = Session::start();
         let reply = server.request("tools/call", json!({"name":"list_accounts","arguments":{}}));

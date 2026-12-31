@@ -22,4 +22,4 @@ pub use messages::{
 pub use repository::FakeMailRepository;
 pub use repository::{MailRepository, MessageMetadata, MessagePage, SearchParams};
 pub use sqlite_repo::SqliteMailRepository;
-pub(crate) use sqlite_repo::{MailIndex, MessageRead};
+pub(crate) use sqlite_repo::{MailIndex, MessageRead, Recipients};

@@ -292,4 +292,36 @@ mod tests {
         assert!(lookup(LookupMode::Quick).is_none());
         assert!(lookup(LookupMode::Full).is_none());
     }
+
+    #[test]
+    fn exact_row_in_bucket_beats_the_cached_global_id() {
+        use crate::mail::locator::LookupMode;
+        let home = TempDir::new().expect("home");
+        let config = make_test_config(&home, None);
+        let row = repo_with_message(Some("imap://a/INBOX".into()))
+            .get_message(1)
+            .expect("row")
+            .expect("present");
+        let dir = home.path().join("V10/a/INBOX.mbox");
+        let hint = dir.join("Messages/10.emlx");
+        let exact = dir.join("UUID/Data/0/Messages/1.emlx");
+        let registry = crate::mail::CacheRegistry::new();
+        let locator = EmlxLocator::new(&registry);
+        let lookup = |mode| {
+            locator
+                .locate_row(&config, &row, mode)
+                .expect("lookup")
+                .map(|file| file.path().to_owned())
+        };
+        let write = |path: &std::path::Path, value: &str| {
+            fs::create_dir_all(path.parent().expect("dir")).expect("create");
+            let contents = format!("Message-ID: <msg1@mail>\n\n{value}");
+            fs::write(path, format!("{}\n{contents}", contents.len())).expect("write");
+        };
+        write(&hint, "hint");
+        assert_eq!(lookup(LookupMode::Full), Some(hint));
+        write(&exact, "exact");
+        assert_eq!(lookup(LookupMode::Quick).as_ref(), Some(&exact));
+        assert_eq!(lookup(LookupMode::Full), Some(exact));
+    }
 }

@@ -9,7 +9,7 @@ use crate::domain::AttachmentMeta;
 use crate::error::MailMcpError;
 use crate::mail::AttachmentStore;
 use crate::mail::EmlxLocator;
-use crate::mail::message_lookup::{load_accessible_message, locate_message_file};
+use crate::mail::message_lookup::{is_accessible, locate_message_file};
 use crate::mail::parser::{MessageParts, Payloads, read_parts};
 use crate::mail::raw_attachments_to_meta;
 use crate::server::content_delivery::WindowRequest;
@@ -177,26 +177,22 @@ pub fn get_message_with_conn(
 ) -> Result<GetMessageResponse, MailMcpError> {
     let request = MessageRequest::parse(&params)?;
     let id = request.id;
-    let read = if params.include_recipients {
-        repo.message_with_recipients(id, |row| {
-            crate::mail::message_lookup::is_accessible(config, row)
-        })?
+    let recipients = if params.include_recipients {
+        crate::db::Recipients::Include
     } else {
-        load_accessible_message(config, repo, id)?.map(|row| crate::db::MessageRead {
-            row,
-            recipients: Vec::new(),
-        })
+        crate::db::Recipients::Omit
     };
+    let read = repo.read_message(id, recipients, |row| is_accessible(config, row))?;
     let Some(read) = read else {
         return Err(MailMcpError::MessageNotFound {
             id: params.message_id,
         });
     };
     if !params.include_body && !params.include_attachments_summary {
-        return Ok(without_body(metadata(repo, read)?));
+        return Ok(without_body(metadata(read)));
     }
     let path = locate_message_file(locator, config, &read.row)?;
-    let result = metadata(repo, read)?;
+    let result = metadata(read);
     let Some(path) = path else {
         return unavailable(
             result,
@@ -218,11 +214,12 @@ fn unavailable(
     Ok(GetMessageResponse::partial(result, guidance))
 }
 
-fn metadata(
-    repo: &dyn MailRepository,
-    read: crate::db::MessageRead,
-) -> Result<GetMessageResult, MailMcpError> {
-    let crate::db::MessageRead { row, recipients } = read;
+fn metadata(read: crate::db::MessageRead) -> GetMessageResult {
+    let crate::db::MessageRead {
+        row,
+        recipients,
+        epoch,
+    } = read;
     let (mut to, mut cc) = (Vec::new(), Vec::new());
     for (addr, kind) in recipients {
         match kind {
@@ -231,9 +228,8 @@ fn metadata(
             _ => {}
         }
     }
-    let epoch = repo.detect_epoch_offset()?;
     let date = |ts| crate::domain::timestamp_to_iso(ts, epoch);
-    Ok(GetMessageResult {
+    GetMessageResult {
         id: row.rowid.to_string(),
         message_id_header: row.message_id_header.or(row.message_id),
         subject: row.subject.unwrap_or_default(),
@@ -244,7 +240,7 @@ fn metadata(
         date_received: row.date_received.map(date),
         body: None,
         attachments: Vec::new(),
-    })
+    }
 }
 
 fn without_body(result: GetMessageResult) -> GetMessageResponse {
@@ -874,10 +870,11 @@ mod tests {
         let (_home, repo) = make_test_repo();
         let row = repo.get_message(1).expect("row").expect("present");
         let read = crate::db::MessageRead {
+            epoch: 0,
             row,
             recipients: Vec::new(),
         };
-        let result = metadata(&repo, read).expect("metadata");
+        let result = metadata(read);
         let request = MessageRequest {
             id: 1,
             body: Some(WindowRequest::new(0, 4, None).expect("body request")),

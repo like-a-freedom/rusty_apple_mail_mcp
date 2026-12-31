@@ -116,7 +116,7 @@ impl SqliteMailRepository {
 
     /// Get the detected epoch offset.
     pub fn epoch_offset(&self) -> i64 {
-        self.epoch_offset.cached().unwrap_or_default()
+        self.epoch_offset.estimate()
     }
 
     /// Get a reference to the underlying SQLite connection mutex.
@@ -176,18 +176,7 @@ impl MailRepository for SqliteMailRepository {
     }
 
     fn get_message(&self, id: i64) -> Result<Option<MessageRow>, MailMcpError> {
-        self.read(|conn| {
-            if self.epoch_offset.cached().is_some() {
-                return get_message_by_id(conn, id);
-            }
-            let tx = conn.transaction()?;
-            let row = get_message_by_id(&tx, id)?;
-            if row.is_some() {
-                self.epoch_offset.observe(&tx)?;
-            }
-            tx.commit()?;
-            Ok(row)
-        })
+        self.read(|conn| get_message_by_id(conn, id))
     }
 
     fn get_recipients(&self, message_id: i64) -> Result<Vec<(String, i32)>, MailMcpError> {
@@ -273,11 +262,19 @@ thread_local! {
 }
 
 pub(crate) struct SearchRead {
+    pub epoch: i64,
     pub page: MessagePage,
     pub metadata: HashMap<i64, MessageMetadata>,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Recipients {
+    Include,
+    Omit,
+}
+
 pub(crate) struct MessageRead {
+    pub epoch: i64,
     pub row: MessageRow,
     pub recipients: Vec<(String, i32)>,
 }
@@ -340,53 +337,94 @@ impl dyn MailRepository + '_ {
         let visible = params.limit.saturating_sub(1) as usize;
         let Some(sqlite) = self.sqlite_adapter() else {
             let page = self.search_messages_page(params, subject, total)?;
-            return SearchRead::hydrate(page, visible, |ids| self.get_message_metadata(ids));
+            let epoch = dates_for(&page.rows, || self.detect_epoch_offset())?;
+            return SearchRead::hydrate(page, visible, epoch, |ids| self.get_message_metadata(ids));
         };
-        let (criterion, filters) = resolve_criterion(&params, subject, &sqlite.epoch_offset);
+        let (criterion, mut filters) = resolve_criterion(&params, subject, &sqlite.epoch_offset);
         sqlite.read(|conn| {
             let tx = conn.transaction()?;
+            if filters.date_from.is_some() || filters.date_to.is_some() {
+                filters.epoch = Some(sqlite.epoch_offset.observe(&tx)?);
+            }
             let (rows, total_matches) =
                 super::messages::select_snapshot(&tx, criterion.as_ref(), &filters, total)?;
-            if !rows.is_empty() {
-                sqlite.epoch_offset.observe(&tx)?;
-            }
-            let result = SearchRead::hydrate(
-                MessagePage {
-                    rows,
-                    total_matches,
-                },
-                visible,
-                |ids| query_metadata(&tx, ids),
-            )?;
+            let epoch = match filters.epoch {
+                Some(offset) => offset,
+                None => dates_for(&rows, || sqlite.epoch_offset.observe(&tx))?,
+            };
+            let page = MessagePage {
+                rows,
+                total_matches,
+            };
+            let result = SearchRead::hydrate(page, visible, epoch, |ids| query_metadata(&tx, ids))?;
             tx.commit()?;
             Ok(result)
         })
     }
 
-    pub(crate) fn message_with_recipients(
+    pub(crate) fn read_message(
         &self,
         id: i64,
+        mode: Recipients,
         allowed: impl FnOnce(&MessageRow) -> bool,
     ) -> Result<Option<MessageRead>, MailMcpError> {
         let Some(sqlite) = self.sqlite_adapter() else {
             let Some(row) = self.get_message(id)?.filter(allowed) else {
                 return Ok(None);
             };
-            return Ok(Some(MessageRead {
+            return MessageRead::load(
                 row,
-                recipients: self.get_recipients(id)?,
-            }));
+                mode,
+                || self.detect_epoch_offset(),
+                || self.get_recipients(id),
+            )
+            .map(Some);
         };
         sqlite.read(|conn| {
             let tx = conn.transaction()?;
             let Some(row) = get_message_by_id(&tx, id)?.filter(allowed) else {
                 return Ok(None);
             };
-            sqlite.epoch_offset.observe(&tx)?;
-            let recipients = get_recipients(&tx, id)?;
+            let read = MessageRead::load(
+                row,
+                mode,
+                || sqlite.epoch_offset.observe(&tx),
+                || get_recipients(&tx, id),
+            )?;
             tx.commit()?;
-            Ok(Some(MessageRead { row, recipients }))
+            Ok(Some(read))
         })
+    }
+}
+
+impl MessageRead {
+    fn load(
+        row: MessageRow,
+        mode: Recipients,
+        detect: impl FnOnce() -> Result<i64, MailMcpError>,
+        load_recipients: impl FnOnce() -> Result<Vec<(String, i32)>, MailMcpError>,
+    ) -> Result<Self, MailMcpError> {
+        let epoch = dates_for(std::slice::from_ref(&row), detect)?;
+        let recipients = match mode {
+            Recipients::Include => load_recipients()?,
+            Recipients::Omit => Vec::new(),
+        };
+        Ok(Self {
+            row,
+            recipients,
+            epoch,
+        })
+    }
+}
+
+fn dates_for(
+    rows: &[MessageRow],
+    detect: impl FnOnce() -> Result<i64, MailMcpError>,
+) -> Result<i64, MailMcpError> {
+    if rows.iter().any(MessageRow::has_dates) {
+        detect()
+    } else {
+        Ok(0)
     }
 }
 
@@ -394,6 +432,7 @@ impl SearchRead {
     fn hydrate(
         page: MessagePage,
         visible: usize,
+        epoch: i64,
         query: impl FnOnce(&[i64]) -> Result<HashMap<i64, MessageMetadata>, MailMcpError>,
     ) -> Result<Self, MailMcpError> {
         #[cfg(test)]
@@ -411,7 +450,11 @@ impl SearchRead {
         } else {
             query(&ids)?
         };
-        Ok(Self { page, metadata })
+        Ok(Self {
+            page,
+            metadata,
+            epoch,
+        })
     }
 }
 
@@ -422,7 +465,7 @@ impl SearchRead {
 fn resolve_criterion<'a>(
     params: &'a SearchParams,
     subject: Option<&SubjectCriterion>,
-    epoch: &'a IndexEpoch,
+    epoch: &IndexEpoch,
 ) -> (Option<SubjectCriterion>, SearchFilters<'a>) {
     let criterion = subject.cloned().or_else(|| {
         params
@@ -431,7 +474,7 @@ fn resolve_criterion<'a>(
             .map(|text| SubjectCriterion::Tokens(text.to_string()))
     });
     let filters = SearchFilters {
-        epoch: Some(epoch),
+        epoch: epoch.cached(),
         date_from: params.date_from,
         date_to: params.date_to,
         sender: params.sender.as_deref(),
@@ -527,7 +570,7 @@ mod tests {
             assert_eq!(result.metadata[&7].summary.as_deref(), Some("allowed"));
             assert!(
                 reader
-                    .message_with_recipients(7, |row| row.mailbox_url
+                    .read_message(7, Recipients::Include, |row| row.mailbox_url
                         == result.page.rows[0].mailbox_url)
                     .expect("scoped lookup")
                     .is_none()
@@ -558,7 +601,7 @@ mod tests {
             .expect("seed draft");
         let reader: &dyn MailRepository = &repo;
         let draft = reader
-            .message_with_recipients(7, |_| {
+            .read_message(7, Recipients::Include, |_| {
                 writer
                     .execute_batch(
                         "UPDATE messages SET subject=2; UPDATE recipients SET address=2;",
@@ -571,7 +614,7 @@ mod tests {
         assert_eq!(draft.row.subject.as_deref(), Some("before"));
         assert_eq!(draft.recipients[0].0, "before@mail");
         let next = reader
-            .message_with_recipients(7, |_| true)
+            .read_message(7, Recipients::Include, |_| true)
             .expect("read")
             .expect("found");
         assert_eq!(next.row.subject.as_deref(), Some("after"));
@@ -593,7 +636,7 @@ mod tests {
             .execute_batch("CREATE TABLE messages(date_received, date_sent)")
             .expect("schema");
         let reader: &dyn MailRepository = &repo;
-        let result = reader.message_with_recipients(7, |_| {
+        let result = reader.read_message(7, Recipients::Include, |_| {
             std::fs::rename(&replacement, &db).expect("replace");
             true
         });
@@ -606,7 +649,7 @@ mod tests {
         start.wait();
         for _ in 0..64 {
             let draft = repo
-                .message_with_recipients(7, |_| true)
+                .read_message(7, Recipients::Include, |_| true)
                 .expect("snapshot")
                 .expect("draft");
             assert_eq!(draft.recipients.len(), 1);
@@ -797,5 +840,44 @@ mod tests {
         let (_temp, repo) = make_test_repo();
         let any = repo.as_any();
         assert!(any.is::<SqliteMailRepository>());
+    }
+
+    #[test]
+    fn search_keeps_the_epoch_of_its_snapshot_when_new_dates_sync() {
+        use crate::server::tools::search_index;
+        let (home, repo) = make_test_repo();
+        let writer = Connection::open(home.path().join("test.db")).expect("writer");
+        writer.execute_batch("PRAGMA journal_mode=WAL;
+            ALTER TABLE messages ADD COLUMN summary INTEGER;
+            CREATE TABLE summaries(summary TEXT);
+            CREATE TABLE attachments(message INTEGER);
+            INSERT INTO mailboxes VALUES(1,'imap://a/INBOX');
+            INSERT INTO messages(ROWID,mailbox,date_received,date_sent) VALUES(7,1,1104537600,1104537600);").expect("old message");
+        PAGE_READ.set(Some(Box::new(move || {
+            writer.execute_batch("INSERT INTO messages(ROWID,mailbox,date_received,date_sent) VALUES(8,1,1726358400,1726358400);").expect("sync");
+        })));
+        let db = home.path().join("V10/MailData");
+        std::fs::create_dir_all(&db).expect("dir");
+        std::fs::write(db.join("Envelope Index"), "").expect("file");
+        let config = crate::config::MailConfig::new(
+            home.path().to_owned(),
+            "V10".into(),
+            None,
+            HashMap::new(),
+            None,
+        )
+        .expect("config");
+        let registry = crate::mail::CacheRegistry::new();
+        let locator = crate::mail::EmlxLocator::new(&registry);
+        let params = serde_json::from_value(
+            serde_json::json!({"date_from":"2036-01-02","date_to":"2036-01-02"}),
+        )
+        .expect("params");
+        let page = search_index(&config, &repo, &locator, params).expect("page");
+        assert_eq!(
+            serde_json::to_value(page).expect("serialize")["messages"][0]["date_sent"],
+            "2036-01-02T00:00Z"
+        );
+        assert_eq!(repo.detect_epoch_offset().expect("next read"), 0);
     }
 }

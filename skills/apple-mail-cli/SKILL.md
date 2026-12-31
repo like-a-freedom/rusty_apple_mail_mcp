@@ -62,7 +62,7 @@ the evidence is too thin.
 the stored URL. Keep encoded characters such as `%20` and underscores as listed.
 
 Dates use UTC. If the index has no dates yet, retry after Mail syncs the first dated
-message. The reader then uses that index’s date convention for filters and output.
+message. The reader rechecks a provisional future date as newer messages arrive.
 
 By default `--subject-query` is split into tokens and punctuation and spacing are ignored. Pass
 `--subject-match literal` to match the query as one exact substring, keeping brackets, `%`, `_` and
@@ -89,7 +89,7 @@ lookup ends with `has_more` false.
 If a local file cannot be matched within the selected mailbox, report the missing content.
 When several files share a Message-ID, use `get-message` with the exact row ID
 from search. If the reader cannot distinguish the copies, report missing content.
-File previews require a matching numeric file hint and honor the indexed Message-ID.
+File previews require a matching row ID and honor the indexed Message-ID.
 If a message changes between lookup and reading, discard the previous window and
 restart at offset 0 after Mail finishes syncing.
 After Mail finishes syncing, retry `get-message` to refresh the file lookup. A full

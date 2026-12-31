@@ -35,6 +35,12 @@ pub struct MessageRow {
     pub message_id_header: Option<String>,
 }
 
+impl MessageRow {
+    pub(crate) fn has_dates(&self) -> bool {
+        self.date_received.is_some() || self.date_sent.is_some()
+    }
+}
+
 fn read_optional_string(row: &Row<'_>, index: usize) -> rusqlite::Result<Option<String>> {
     match row.get_ref(index)? {
         ValueRef::Null => Ok(None),
@@ -131,7 +137,7 @@ pub fn tokenize(input: &str) -> Vec<String> {
 #[derive(Debug, Clone, Default)]
 pub struct SearchFilters<'a> {
     /// Share the reader's date convention between selection and presentation.
-    pub(super) epoch: Option<&'a super::epoch::IndexEpoch>,
+    pub(super) epoch: Option<i64>,
     /// Inclusive lower bound on the receive date, in Unix seconds.
     pub date_from: Option<i64>,
     /// Inclusive upper bound on the receive date, in Unix seconds.
@@ -217,7 +223,7 @@ fn build_search_predicate(
     } = *filters;
     let epoch_offset = if date_from.is_some() || date_to.is_some() {
         match filters.epoch {
-            Some(epoch) => epoch.observe(conn)?,
+            Some(epoch) => epoch,
             None => detect_epoch_offset_seconds(conn)?,
         }
     } else {
