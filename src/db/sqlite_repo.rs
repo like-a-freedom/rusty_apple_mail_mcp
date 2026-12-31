@@ -142,15 +142,28 @@ impl MailRepository for SqliteMailRepository {
         &self,
         message_ids: &[i64],
     ) -> Result<HashMap<i64, MessageMetadata>, MailMcpError> {
-        if message_ids.is_empty() {
-            return Ok(HashMap::new());
-        }
         let conn = self.lock_connection()?;
-        let placeholders = std::iter::repeat_n("?", message_ids.len())
-            .collect::<Vec<_>>()
-            .join(", ");
-        let sql = format!(
-            r"
+        query_metadata(&conn, message_ids)
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+fn query_metadata(
+    conn: &Connection,
+    message_ids: &[i64],
+) -> Result<HashMap<i64, MessageMetadata>, MailMcpError> {
+    if message_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    let placeholders = std::iter::repeat_n("?", message_ids.len())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!(
+        r"
             SELECT
                 m.ROWID,
                 sm.summary,
@@ -161,32 +174,112 @@ impl MailRepository for SqliteMailRepository {
             WHERE m.ROWID IN ({placeholders})
             GROUP BY m.ROWID, sm.summary
             "
-        );
-        let params: Vec<&dyn rusqlite::ToSql> = message_ids
-            .iter()
-            .map(|id| id as &dyn rusqlite::ToSql)
-            .collect();
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(params.as_slice(), |row| {
-            let attachment_count: i64 = row.get(2)?;
-            Ok((
-                row.get::<_, i64>(0)?,
-                MessageMetadata {
-                    summary: row.get(1)?,
-                    attachment_count: u32::try_from(attachment_count.max(0)).unwrap_or(u32::MAX),
-                },
-            ))
-        })?;
-        let mut metadata = HashMap::with_capacity(message_ids.len());
-        for row in rows {
-            let (message_id, entry) = row?;
-            metadata.insert(message_id, entry);
-        }
-        Ok(metadata)
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(message_ids), |row| {
+        let attachment_count: i64 = row.get(2)?;
+        Ok((
+            row.get::<_, i64>(0)?,
+            MessageMetadata {
+                summary: row.get(1)?,
+                attachment_count: u32::try_from(attachment_count.max(0)).unwrap_or(u32::MAX),
+            },
+        ))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+#[cfg(test)]
+thread_local! {
+    static PAGE_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
+}
+
+pub(crate) struct SearchRead {
+    pub page: MessagePage,
+    pub metadata: HashMap<i64, MessageMetadata>,
+}
+
+// Keep the existing public repository contract for external backends. Only
+// the SQLite adapter owns a connection on which we can group reads atomically.
+impl dyn MailRepository + '_ {
+    pub(crate) fn read_search(
+        &self,
+        params: SearchParams,
+        subject: Option<&SubjectCriterion>,
+        total: bool,
+    ) -> Result<SearchRead, MailMcpError> {
+        let visible = params.limit.saturating_sub(1) as usize;
+        let Some(sqlite) = MailRepository::as_any(self).downcast_ref::<SqliteMailRepository>()
+        else {
+            let page = self.search_messages_page(params, subject, total)?;
+            return SearchRead::hydrate(page, visible, |ids| self.get_message_metadata(ids));
+        };
+        let (criterion, filters) = resolve_criterion(&params, subject);
+        let mut conn = sqlite.lock_connection()?;
+        let tx = conn.transaction()?;
+        let (rows, total_matches) =
+            super::messages::select_snapshot(&tx, criterion.as_ref(), &filters, total)?;
+        let result = SearchRead::hydrate(
+            MessagePage {
+                rows,
+                total_matches,
+            },
+            visible,
+            |ids| query_metadata(&tx, ids),
+        )?;
+        tx.commit()?;
+        Ok(result)
     }
 
-    fn as_any(&self) -> &dyn Any {
-        self
+    pub(crate) fn recipients_for(
+        &self,
+        row: &MessageRow,
+    ) -> Result<Vec<(String, i32)>, MailMcpError> {
+        let Some(sqlite) = MailRepository::as_any(self).downcast_ref::<SqliteMailRepository>()
+        else {
+            return self.get_recipients(row.rowid);
+        };
+        let mut conn = sqlite.lock_connection()?;
+        let tx = conn.transaction()?;
+        let current = get_message_by_id(&tx, row.rowid)?;
+        if !current.is_some_and(|now| {
+            now.mailbox_url == row.mailbox_url
+                && now.message_id == row.message_id
+                && now.message_id_header == row.message_id_header
+                && now.global_message_id == row.global_message_id
+        }) {
+            return Err(MailMcpError::MessageNotFound {
+                id: row.rowid.to_string(),
+            });
+        }
+        let recipients = get_recipients(&tx, row.rowid)?;
+        tx.commit()?;
+        Ok(recipients)
+    }
+}
+
+impl SearchRead {
+    fn hydrate(
+        page: MessagePage,
+        visible: usize,
+        query: impl FnOnce(&[i64]) -> Result<HashMap<i64, MessageMetadata>, MailMcpError>,
+    ) -> Result<Self, MailMcpError> {
+        #[cfg(test)]
+        if let Some(writer) = PAGE_READ.take() {
+            writer();
+        }
+        let ids = page
+            .rows
+            .iter()
+            .take(visible)
+            .map(|row| row.rowid)
+            .collect::<Vec<_>>();
+        let metadata = if ids.is_empty() {
+            HashMap::new()
+        } else {
+            query(&ids)?
+        };
+        Ok(Self { page, metadata })
     }
 }
 
@@ -261,6 +354,66 @@ mod tests {
 
         let repo = SqliteMailRepository::new(&db_path).unwrap();
         (temp_dir, repo)
+    }
+
+    #[test]
+    fn search_and_recipients_cannot_cross_accounts_during_sync() {
+        for total in [false, true] {
+            let (home, repo) = make_test_repo();
+            let writer = Connection::open(home.path().join("test.db")).expect("writer");
+            writer
+                .execute_batch(
+                    "PRAGMA journal_mode=WAL;
+                ALTER TABLE messages ADD COLUMN summary INTEGER;
+                CREATE TABLE summaries(summary TEXT);
+                CREATE TABLE attachments(message INTEGER);
+                INSERT INTO mailboxes VALUES(1, 'imap://a/INBOX'), (2, 'imap://b/INBOX');
+                INSERT INTO summaries VALUES('allowed'), ('other');
+                INSERT INTO messages(ROWID,mailbox,summary) VALUES(7,1,1);
+                INSERT INTO addresses VALUES(1,'other@mail');",
+                )
+                .expect("seed");
+            PAGE_READ.set(Some(Box::new(move || {
+                writer
+                    .execute_batch(
+                        "UPDATE messages SET mailbox=2, summary=2;
+                 INSERT INTO recipients VALUES(7,1,0);",
+                    )
+                    .expect("sync")
+            })));
+            let reader: &dyn MailRepository = &repo;
+            let params = SearchParams {
+                allowed_accounts: Some(vec!["imap://a".into()]),
+                limit: 2,
+                ..Default::default()
+            };
+            let result = reader
+                .read_search(params.clone(), None, total)
+                .expect("search");
+            assert_eq!(result.metadata[&7].summary.as_deref(), Some("allowed"));
+            assert!(reader.recipients_for(&result.page.rows[0]).is_err());
+            assert!(
+                reader
+                    .read_search(params, None, total)
+                    .expect("next")
+                    .page
+                    .rows
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn locked_query_is_retryable_even_after_opening() {
+        let (home, repo) = make_test_repo();
+        let writer = Connection::open(home.path().join("test.db")).expect("writer");
+        repo.conn()
+            .lock()
+            .expect("lock")
+            .busy_timeout(std::time::Duration::ZERO)
+            .expect("no wait");
+        writer.execute_batch("BEGIN EXCLUSIVE").expect("exclusive");
+        std::assert_matches!(repo.get_message(1), Err(MailMcpError::DatabaseLocked(_)));
     }
 
     #[test]

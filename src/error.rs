@@ -178,7 +178,7 @@ pub enum MailMcpError {
     DatabaseLocked(String),
 
     #[error("SQLite query failed: {0}")]
-    Sqlite(#[from] rusqlite::Error),
+    Sqlite(#[source] rusqlite::Error),
 
     #[error("Message {id} not found in the index")]
     MessageNotFound { id: String },

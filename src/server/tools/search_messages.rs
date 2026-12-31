@@ -295,20 +295,36 @@ impl PageRequest {
 }
 
 fn validate_params(params: &SearchMessagesInput) -> Result<PageRequest, String> {
-    let has_any_filter = params.subject_query.is_some()
-        || params.date_from.is_some()
-        || params.date_to.is_some()
-        || params.sender.is_some()
-        || params.participant.is_some()
-        || params.account.is_some()
-        || params.mailbox.is_some();
-
-    if !has_any_filter {
+    let filters = [
+        ("subject_query", &params.subject_query),
+        ("date_from", &params.date_from),
+        ("date_to", &params.date_to),
+        ("sender", &params.sender),
+        ("participant", &params.participant),
+        ("account", &params.account),
+        ("mailbox", &params.mailbox),
+    ];
+    if filters.iter().all(|(_, value)| value.is_none()) {
         return Err(
             "At least one filter must be provided: subject_query, date_from, date_to, sender, participant, account, or mailbox.".to_string(),
         );
     }
 
+    for (name, value) in filters {
+        if let Some(text) = value
+            && (text.trim().is_empty() || text.contains('\0'))
+        {
+            if name == "subject_query"
+                && params.subject_match == SubjectMatch::Literal
+                && text.trim().is_empty()
+            {
+                continue;
+            }
+            return Err(format!(
+                "{name} must be non-blank and contain no NUL characters."
+            ));
+        }
+    }
     if !(1..=100).contains(&params.limit) {
         return Err(format!(
             "limit must be between 1 and 100, got {}. Use offset to paginate beyond 100 results",
@@ -340,6 +356,11 @@ fn parse_date_range(params: &SearchMessagesInput) -> Result<(Option<i64>, Option
         None => None,
     };
 
+    if let (Some(from), Some(to)) = (date_from_ts, date_to_ts)
+        && from > to
+    {
+        return Err("date_from must be on or before date_to.".into());
+    }
     Ok((date_from_ts, date_to_ts))
 }
 
@@ -440,27 +461,11 @@ fn resolve_account_filter(
         )));
     }
 
-    let scoped_metadata: std::borrow::Cow<
-        '_,
-        std::collections::HashMap<String, crate::accounts::AccountMetadata>,
-    > = match allowed_account_ids {
-        Some(allowed) => std::borrow::Cow::Owned(
-            account_metadata
-                .iter()
-                .filter(|(id, _)| allowed.iter().any(|allowed_id| allowed_id == *id))
-                .map(|(id, meta)| (id.clone(), meta.clone()))
-                .collect(),
-        ),
-        None => std::borrow::Cow::Borrowed(account_metadata),
-    };
-
-    let resolved =
-        crate::accounts::resolve_account_selectors(&[value.to_string()], scoped_metadata.as_ref())
-            .map_err(|_| not_matched())?;
-
-    let canonical = resolved.into_iter().next().ok_or_else(not_matched)?;
-
-    Ok(Some(canonical))
+    let available = account_metadata
+        .values()
+        .filter(|account| allowed_account_ids.is_none_or(|ids| ids.contains(&account.account_id)));
+    let canonical = crate::accounts::resolve_one(value, available).map_err(|_| not_matched())?;
+    Ok(Some(canonical.to_owned()))
 }
 
 /// Build the guidance for an empty Page from the request and its scoped outcome.
@@ -542,14 +547,15 @@ impl Search {
         repo: &dyn MailRepository,
         locator: &EmlxLocator<'_>,
     ) -> Result<SearchMessagesOutput, MailMcpError> {
-        let MessagePage {
-            mut rows,
-            total_matches,
-        } = repo.search_messages_page(
+        let read = repo.read_search(
             self.filters,
             self.subject.as_ref(),
             self.input.include_total,
         )?;
+        let MessagePage {
+            mut rows,
+            total_matches,
+        } = read.page;
         if rows.is_empty() {
             return Ok(SearchMessagesOutput::not_found(
                 build_not_found_guidance(&self.input),
@@ -557,8 +563,6 @@ impl Search {
             ));
         }
         let next_offset = self.page.next_offset(&mut rows)?;
-        let ids = rows.iter().map(|row| row.rowid).collect::<Vec<_>>();
-        let metadata = repo.get_message_metadata(&ids)?;
         let hydration = Hydration {
             config,
             locator,
@@ -567,7 +571,7 @@ impl Search {
         };
         let messages = rows
             .iter()
-            .map(|row| hydration.hydrate(row, metadata.get(&row.rowid)))
+            .map(|row| hydration.hydrate(row, read.metadata.get(&row.rowid)))
             .collect();
         tracing::debug!(
             rows = rows.len(),

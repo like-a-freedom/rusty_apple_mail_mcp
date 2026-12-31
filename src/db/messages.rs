@@ -52,15 +52,8 @@ fn read_optional_string(row: &Row<'_>, index: usize) -> rusqlite::Result<Option<
     }
 }
 
-fn escape_like(token: &str) -> String {
-    token.replace('%', "\\%").replace('_', "\\_")
-}
-
-/// Escape a literal subject so `\`, `%` and `_` reach LIKE as plain text.
-///
-/// Unlike [`escape_like`], the backslash itself is escaped too: a literal query
-/// has to survive exactly one pass through the pattern.
-fn escape_like_literal(text: &str) -> String {
+/// Escape a substring for one pass through SQLite LIKE.
+fn escape_like(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
     for ch in text.chars() {
         if matches!(ch, '\\' | '%' | '_') {
@@ -248,19 +241,19 @@ fn build_search_predicate(
             }
             SubjectCriterion::Literal(text) => {
                 conditions.push("s.subject LIKE ? ESCAPE '\\'".to_string());
-                params.push(Box::new(format!("%{}%", escape_like_literal(text))));
+                params.push(Box::new(format!("%{}%", escape_like(text))));
             }
         }
     }
 
     if let Some(from) = date_from {
         conditions.push("m.date_received >= ?".to_string());
-        params.push(Box::new(from - epoch_offset));
+        params.push(Box::new(from.saturating_sub(epoch_offset)));
     }
 
     if let Some(to) = date_to {
         conditions.push("m.date_received <= ?".to_string());
-        params.push(Box::new(to - epoch_offset));
+        params.push(Box::new(to.saturating_sub(epoch_offset)));
     }
 
     if let Some(sender_addr) = sender {
@@ -270,7 +263,7 @@ fn build_search_predicate(
 
     if let Some(participant_addr) = participant {
         conditions.push(
-            "EXISTS (SELECT 1 FROM recipients r JOIN addresses ra ON ra.ROWID = r.address WHERE r.message = m.ROWID AND ra.address = ?)".to_string(),
+            "EXISTS (SELECT 1 FROM recipients r JOIN addresses ra ON ra.ROWID = r.address WHERE r.message = m.ROWID AND r.type IN (0, 1) AND ra.address = ?)".to_string(),
         );
         params.push(Box::new(participant_addr.to_string()));
     }
@@ -294,8 +287,8 @@ fn build_search_predicate(
     }
 
     if let Some(mailbox_filter) = mailbox {
-        conditions.push("mb.url LIKE ?".to_string());
-        params.push(Box::new(format!("%{mailbox_filter}%")));
+        conditions.push("mb.url LIKE ? ESCAPE '\\'".to_string());
+        params.push(Box::new(format!("%{}%", escape_like(mailbox_filter))));
     }
 
     let where_clause = if conditions.is_empty() {
@@ -327,17 +320,7 @@ pub fn search_messages_by_criterion(
     select_page(conn, predicate, filters)
 }
 
-fn select_page(
-    conn: &Connection,
-    predicate: SearchPredicate,
-    filters: &SearchFilters<'_>,
-) -> Result<Vec<MessageRow>, MailMcpError> {
-    let SearchPredicate {
-        where_clause,
-        mut params,
-    } = predicate;
-    let sql = format!(
-        r#"
+const MESSAGE_SELECT: &str = r"
         SELECT
             m.ROWID,
             s.subject,
@@ -353,6 +336,34 @@ fn select_page(
         LEFT JOIN addresses a ON m.sender = a.ROWID
         LEFT JOIN mailboxes mb ON m.mailbox = mb.ROWID
         LEFT JOIN message_global_data mgd ON mgd.ROWID = m.global_message_id
+";
+
+fn read_message(row: &Row<'_>) -> rusqlite::Result<MessageRow> {
+    Ok(MessageRow {
+        rowid: row.get(0)?,
+        subject: row.get(1)?,
+        sender: row.get(2)?,
+        mailbox_url: row.get(3)?,
+        date_sent: row.get(4)?,
+        date_received: row.get(5)?,
+        message_id: read_optional_string(row, 6)?,
+        global_message_id: row.get(7)?,
+        message_id_header: read_optional_string(row, 8)?,
+    })
+}
+
+fn select_page(
+    conn: &Connection,
+    predicate: SearchPredicate,
+    filters: &SearchFilters<'_>,
+) -> Result<Vec<MessageRow>, MailMcpError> {
+    let SearchPredicate {
+        where_clause,
+        mut params,
+    } = predicate;
+    let sql = format!(
+        r#"
+        {MESSAGE_SELECT}
         {where_clause}
         ORDER BY m.date_received DESC, m.ROWID DESC LIMIT ? OFFSET ?
         "#
@@ -364,26 +375,8 @@ fn select_page(
     let param_refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(AsRef::as_ref).collect();
 
     let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(param_refs.as_slice(), |row| {
-        Ok(MessageRow {
-            rowid: row.get(0)?,
-            subject: row.get(1)?,
-            sender: row.get(2)?,
-            mailbox_url: row.get(3)?,
-            date_sent: row.get(4)?,
-            date_received: row.get(5)?,
-            message_id: read_optional_string(row, 6)?,
-            global_message_id: row.get(7)?,
-            message_id_header: read_optional_string(row, 8)?,
-        })
-    })?;
-
-    let mut results = Vec::new();
-    for row in rows {
-        results.push(row?);
-    }
-
-    Ok(results)
+    let rows = stmt.query_map(param_refs.as_slice(), read_message)?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 /// Count the rows a Page would traverse, ignoring its limit and offset.
@@ -449,17 +442,27 @@ pub fn search_page_by_criterion(
         return Ok((rows, None));
     }
 
-    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
-    let predicate = build_search_predicate(&tx, subject, filters)?;
-    let total = count_rows(&tx, &predicate)?;
+    let tx = conn.transaction()?;
+    let result = select_snapshot(&tx, subject, filters, true)?;
+    tx.commit()?;
+    Ok(result)
+}
+
+pub(super) fn select_snapshot(
+    tx: &rusqlite::Transaction<'_>,
+    subject: Option<&SubjectCriterion>,
+    filters: &SearchFilters<'_>,
+    include_total: bool,
+) -> Result<(Vec<MessageRow>, Option<u64>), MailMcpError> {
+    let predicate = build_search_predicate(tx, subject, filters)?;
+    let total = include_total
+        .then(|| count_rows(tx, &predicate))
+        .transpose()?;
     #[cfg(test)]
-    if let Some(callback) = COUNT_CHECKPOINT.take() {
+    if include_total && let Some(callback) = COUNT_CHECKPOINT.take() {
         callback();
     }
-    let rows = select_page(&tx, predicate, filters)?;
-    tx.commit()?;
-
-    Ok((rows, Some(total)))
+    Ok((select_page(tx, predicate, filters)?, total))
 }
 
 #[cfg(test)]
@@ -487,45 +490,9 @@ pub fn address_exists(conn: &Connection, address: &str) -> Result<bool, MailMcpE
 ///
 /// Returns [`MailMcpError::Sqlite`] if the query fails.
 pub fn get_message_by_id(conn: &Connection, id: i64) -> Result<Option<MessageRow>, MailMcpError> {
-    let mut stmt = conn.prepare(
-        r#"
-        SELECT
-            m.ROWID,
-            s.subject,
-            a.address,
-            mb.url,
-            m.date_sent,
-            m.date_received,
-            m.message_id,
-            m.global_message_id,
-            mgd.message_id_header
-        FROM messages m
-        LEFT JOIN subjects s ON m.subject = s.ROWID
-        LEFT JOIN addresses a ON m.sender = a.ROWID
-        LEFT JOIN mailboxes mb ON m.mailbox = mb.ROWID
-        LEFT JOIN message_global_data mgd ON mgd.ROWID = m.global_message_id
-        WHERE m.ROWID = ?
-        "#,
-    )?;
-
-    let mut rows = stmt.query_map(params![id], |row| {
-        Ok(MessageRow {
-            rowid: row.get(0)?,
-            subject: row.get(1)?,
-            sender: row.get(2)?,
-            mailbox_url: row.get(3)?,
-            date_sent: row.get(4)?,
-            date_received: row.get(5)?,
-            message_id: read_optional_string(row, 6)?,
-            global_message_id: row.get(7)?,
-            message_id_header: read_optional_string(row, 8)?,
-        })
-    })?;
-
-    match rows.next() {
-        Some(result) => result.map(Some).map_err(MailMcpError::Sqlite),
-        None => Ok(None),
-    }
+    use rusqlite::OptionalExtension;
+    let sql = format!("{MESSAGE_SELECT} WHERE m.ROWID = ?");
+    Ok(conn.query_row(&sql, params![id], read_message).optional()?)
 }
 
 /// Get recipients for a message.
@@ -688,6 +655,39 @@ mod tests {
         )
         .expect("seed hyphenated test schema");
         conn
+    }
+
+    #[test]
+    fn mailbox_like_characters_are_literal_and_participant_is_to_or_cc() {
+        let mut conn = make_test_db();
+        conn.execute_batch(
+            "UPDATE mailboxes SET url='imap://a/SentX20Items1';
+            UPDATE recipients SET type=2;",
+        )
+        .expect("set up");
+        for filters in [
+            SearchFilters {
+                mailbox: Some("Sent%20Items"),
+                ..Default::default()
+            },
+            SearchFilters {
+                mailbox: Some("Items_"),
+                ..Default::default()
+            },
+            SearchFilters {
+                participant: Some("bob@example.com"),
+                ..Default::default()
+            },
+        ] {
+            let filters = SearchFilters {
+                limit: 5,
+                ..filters
+            };
+            let (rows, total) =
+                search_page_by_criterion(&mut conn, None, &filters, true).expect("query");
+            assert_eq!(total, Some(0));
+            assert!(rows.is_empty());
+        }
     }
 
     #[test]

@@ -47,8 +47,12 @@ Done when: Scope and Filter stay distinct, and every account or mailbox selector
 
 `search` needs at least one filter: `--subject-query`, `--date-from`, `--date-to`, `--sender`,
 `--participant`, `--account`, or `--mailbox`. `--limit` accepts 1–100 and defaults to 20. Start with
-the narrowest filter that can answer the question. Broaden it only after the result is `not_found` or
+the narrowest filter that can answer the question. Omit unused filters. Blank filters and
+reversed date ranges are invalid. Broaden it only after the result is `not_found` or
 the evidence is too thin.
+
+`--participant` matches To and CC addresses. `--mailbox` matches a literal substring of
+the stored URL. Keep encoded characters such as `%20` and underscores as listed.
 
 By default `--subject-query` is split into tokens and punctuation and spacing are ignored. Pass
 `--subject-match literal` to match the query as one exact substring, keeping brackets, `%`, `_` and

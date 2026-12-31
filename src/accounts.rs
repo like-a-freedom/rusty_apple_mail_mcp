@@ -129,31 +129,33 @@ pub fn resolve_account_selectors(
     let mut resolved = BTreeSet::new();
 
     for selector in selectors {
-        let matches = accounts
-            .values()
-            .filter(|account| selector_matches(account, selector))
-            .map(|account| account.account_id.clone())
-            .collect::<BTreeSet<_>>();
-
-        match matches.len() {
-            0 => {
-                return Err(MailMcpError::Config(format!(
-                    "APPLE_MAIL_ACCOUNT selector '{selector}' did not match any Mail account"
-                )));
-            }
-            1 => {
-                resolved.extend(matches);
-            }
-            _ => {
-                let joined = matches.into_iter().collect::<Vec<_>>().join(", ");
-                return Err(MailMcpError::Config(format!(
-                    "APPLE_MAIL_ACCOUNT selector '{selector}' is ambiguous and matched multiple accounts: {joined}"
-                )));
-            }
-        }
+        resolved.insert(resolve_one(selector, accounts.values())?.to_owned());
     }
 
     Ok(resolved.into_iter().collect())
+}
+
+pub(crate) fn resolve_one<'a>(
+    selector: &str,
+    accounts: impl Iterator<Item = &'a AccountMetadata>,
+) -> Result<&'a str, MailMcpError> {
+    let matches = accounts
+        .filter(|account| selector_matches(account, selector))
+        .map(|account| account.account_id.as_str())
+        .collect::<BTreeSet<_>>();
+    let Some(&first) = matches.first() else {
+        return Err(MailMcpError::Config(format!(
+            "APPLE_MAIL_ACCOUNT selector '{selector}' did not match any Mail account"
+        )));
+    };
+    if matches.len() == 1 {
+        Ok(first)
+    } else {
+        let joined = matches.into_iter().collect::<Vec<_>>().join(", ");
+        Err(MailMcpError::Config(format!(
+            "APPLE_MAIL_ACCOUNT selector '{selector}' is ambiguous and matched multiple accounts: {joined}"
+        )))
+    }
 }
 
 fn load_property_values(

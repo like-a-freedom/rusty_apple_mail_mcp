@@ -149,9 +149,13 @@ pub fn get_message_with_conn(
     let path = (params.include_body || params.include_attachments_summary)
         .then(|| locate_message_file(locator, config, &row))
         .transpose()?;
+    let recipients = params
+        .include_recipients
+        .then(|| repo.recipients_for(&row))
+        .transpose()?;
     let mut result = metadata(repo, row)?;
-    if params.include_recipients {
-        for (addr, kind) in repo.get_recipients(id)? {
+    if let Some(recipients) = recipients {
+        for (addr, kind) in recipients {
             match kind {
                 0 => result.to.push(addr),
                 1 => result.cc.push(addr),

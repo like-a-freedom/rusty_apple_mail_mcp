@@ -204,7 +204,7 @@ impl MailRepository for FakeMailRepository {
             results.retain(|m| m.mailbox_url.as_ref().is_some_and(|u| u.contains(mailbox)));
         }
 
-        results.sort_by_key(|b| std::cmp::Reverse(b.date_received));
+        results.sort_by_key(|b| std::cmp::Reverse((b.date_received, b.rowid)));
 
         let start = params.offset as usize;
         if start >= results.len() {

@@ -11,6 +11,16 @@ fn is_locked_error(e: &rusqlite::Error) -> bool {
     )
 }
 
+impl From<rusqlite::Error> for MailMcpError {
+    fn from(error: rusqlite::Error) -> Self {
+        if is_locked_error(&error) {
+            Self::DatabaseLocked(error.to_string())
+        } else {
+            Self::Sqlite(error)
+        }
+    }
+}
+
 /// Open the Envelope Index database in read-only mode.
 ///
 /// Uses native filesystem paths and explicit read-only flags.

@@ -1537,3 +1537,18 @@ fn invalid_yaml_scope_cannot_fall_back_to_unrestricted_mail() {
         assert_closed();
     }
 }
+
+#[test]
+fn search_rejects_empty_filters_and_reversed_dates() {
+    let (_home, dir, version) = seed_mail();
+    for flag in ["--subject-query", "--mailbox", "--sender", "--participant"] {
+        let error = run_search_failure(&dir, &version, &[flag, "  "]);
+        assert_eq!(error["error_kind"], "usage_error");
+    }
+    let error = run_search_failure(
+        &dir,
+        &version,
+        &["--date-from", "2026-01-02", "--date-to", "2026-01-01"],
+    );
+    assert_eq!(error["error_kind"], "bad_date");
+}
