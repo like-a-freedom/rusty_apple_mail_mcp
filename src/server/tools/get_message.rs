@@ -2,7 +2,6 @@
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::time::Instant;
 
 use crate::config::MailConfig;
 use crate::db::MailRepository;
@@ -10,9 +9,10 @@ use crate::domain::AttachmentMeta;
 use crate::error::MailMcpError;
 use crate::mail::AttachmentStore;
 use crate::mail::EmlxLocator;
-use crate::mail::{parse_emlx_without_attachment_content, raw_attachments_to_meta};
+use crate::mail::message_lookup::{load_accessible_message, locate_message_file};
+use crate::mail::parser::{Payloads, read_revision};
+use crate::mail::raw_attachments_to_meta;
 use crate::server::tools::ResponseOutcome;
-use crate::server::tools::message_lookup::{load_accessible_message, locate_message_file};
 
 /// Parameters for the `get_message` tool.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -134,217 +134,142 @@ pub struct GetMessageResult {
 /// # Errors
 ///
 /// Returns an error if the database cannot be accessed or the message file cannot be parsed.
-///
-#[allow(clippy::too_many_lines)]
-#[allow(clippy::ptr_arg, clippy::needless_pass_by_value)]
 pub fn get_message_with_conn(
     config: &MailConfig,
     repo: &dyn MailRepository,
     locator: &EmlxLocator<'_>,
     params: GetMessageParams,
 ) -> Result<GetMessageResponse, MailMcpError> {
-    let total_started = Instant::now();
-    let message_id: i64 = match params.message_id.parse() {
-        Ok(id) => id,
-        Err(_) => {
-            return Err(MailMcpError::Validation(
-                "Invalid message_id format. Expected a numeric ID from search results.".to_string(),
-            ));
-        }
-    };
-
-    let db_started = Instant::now();
-    let Some(row) = load_accessible_message(config, repo, message_id)? else {
+    let id = crate::mail::message_lookup::parse_message_id(&params.message_id)?;
+    let Some(row) = load_accessible_message(config, repo, id)? else {
         return Err(MailMcpError::MessageNotFound {
             id: params.message_id,
         });
     };
-
-    let epoch_offset_s = repo.detect_epoch_offset()?;
-
-    let recipients = if params.include_recipients {
-        repo.get_recipients(message_id)?
-    } else {
-        Vec::new()
-    };
-    let db_elapsed = db_started.elapsed();
-
-    let mut to = Vec::new();
-    let mut cc = Vec::new();
-    for (addr, type_) in &recipients {
-        match type_ {
-            0 => to.push(addr.clone()),
-            1 => cc.push(addr.clone()),
-            _ => {}
+    let path = (params.include_body || params.include_attachments_summary)
+        .then(|| locate_message_file(locator, config, &row));
+    let mut result = metadata(repo, row)?;
+    if params.include_recipients {
+        for (addr, kind) in repo.get_recipients(id)? {
+            match kind {
+                0 => result.to.push(addr),
+                1 => result.cc.push(addr),
+                _ => {}
+            }
         }
     }
+    match path {
+        None => Ok(without_body(result)),
+        Some(None) => Ok(GetMessageResponse::partial(
+            result,
+            "No local message file matched this message inside the mailbox subtree. Check Mail sync status.",
+        )),
+        Some(Some(path)) => read_content(&path, id, result, &params),
+    }
+}
 
-    let mut result = GetMessageResult {
+fn metadata(
+    repo: &dyn MailRepository,
+    row: crate::db::MessageRow,
+) -> Result<GetMessageResult, MailMcpError> {
+    let epoch = repo.detect_epoch_offset()?;
+    let date = |ts| crate::domain::timestamp_to_iso(ts, epoch);
+    Ok(GetMessageResult {
         id: row.rowid.to_string(),
-        message_id_header: row.message_id_header.clone().or(row.message_id.clone()),
-        subject: row.subject.clone().unwrap_or_default(),
-        from: row.sender.clone().unwrap_or_default(),
-        to: if params.include_recipients {
-            to
-        } else {
-            Vec::new()
-        },
-        cc: if params.include_recipients {
-            cc
-        } else {
-            Vec::new()
-        },
-        date_sent: row
-            .date_sent
-            .map(|ts| crate::domain::timestamp_to_iso(ts, epoch_offset_s)),
-        date_received: row
-            .date_received
-            .map(|ts| crate::domain::timestamp_to_iso(ts, epoch_offset_s)),
+        message_id_header: row.message_id_header.or(row.message_id),
+        subject: row.subject.unwrap_or_default(),
+        from: row.sender.unwrap_or_default(),
+        to: Vec::new(),
+        cc: Vec::new(),
+        date_sent: row.date_sent.map(date),
+        date_received: row.date_received.map(date),
         body: None,
         attachments: Vec::new(),
-    };
+    })
+}
 
-    if params.include_body || params.include_attachments_summary {
-        let locator_started = Instant::now();
-        let emlx_path = locate_message_file(locator, config, &row);
-        let locator_elapsed = locator_started.elapsed();
-
-        if let Some(ref path) = emlx_path {
-            let parse_started = Instant::now();
-            let revision = crate::server::content_delivery::file_source_revision(path, "v2")?;
-            let (body_text, body_html, attachments) = match parse_emlx_without_attachment_content(
-                path,
-            ) {
-                Ok(parsed) => (
-                    parsed.body_text,
-                    parsed.body_html,
-                    raw_attachments_to_meta(row.rowid, &parsed.attachments),
-                ),
-                Err(MailMcpError::BodyFileNotFound { .. }) => {
-                    return Ok(GetMessageResponse::partial(
-                        result,
-                        "Message body file not found on disk (emlx missing). The message index entry exists but the local file may have been deleted or not yet downloaded. Try another message or check Mail sync status.",
-                    ));
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        "failed to parse emlx for message_id={} mailbox={}: {}",
-                        row.rowid,
-                        row.mailbox_url.as_deref().unwrap_or("unknown"),
-                        error
-                    );
-                    return Ok(GetMessageResponse::partial(
-                        result,
-                        "Message metadata was loaded, but the body could not be parsed from the local message file.",
-                    ));
-                }
-            };
-            if crate::server::content_delivery::file_source_revision(path, "v2")? != revision {
-                return Err(MailMcpError::Validation(
-                    "Message changed while reading. Restart at offset 0.".to_owned(),
-                ));
-            }
-
-            if params.include_body {
-                let representation = if body_text.is_some() {
-                    "plain_text"
-                } else {
-                    "markdown_html"
-                };
-                let normalized_body =
-                    body_text.or_else(|| body_html.as_deref().map(crate::mail::html_to_markdown));
-                if let Some(body) = normalized_body {
-                    let body_bytes = body.as_bytes();
-                    let revision =
-                        crate::server::content_delivery::payload_revision(body_bytes, &revision);
-                    let limit = params
-                        .limit
-                        .min(crate::server::content_delivery::MAX_WINDOW_BYTES);
-                    let window = crate::server::content_delivery::slice_content(
-                        body_bytes,
-                        params.offset,
-                        limit,
-                        &revision,
-                        params.source_revision.as_deref().unwrap_or(&revision),
-                        representation,
-                        None,
-                    )?;
-                    let window_text = str::from_utf8(
-                        &body_bytes[window.offset..window.offset + window.bytes_returned],
-                    )
-                    .unwrap_or("");
-                    result.body = Some(window_text.to_string());
-                    // Populate attachments before returning the windowed response
-                    if params.include_attachments_summary {
-                        result.attachments = attachments;
-                    }
-                    tracing::debug!(
-                        "get_message completed: message_id={}, db={} ms, locator={} ms, parse={} ms, total={} ms, include_body={}, include_attachments_summary={}",
-                        row.rowid,
-                        db_elapsed.as_millis(),
-                        locator_elapsed.as_millis(),
-                        parse_started.elapsed().as_millis(),
-                        total_started.elapsed().as_millis(),
-                        params.include_body,
-                        params.include_attachments_summary,
-                    );
-                    return if window.complete {
-                        Ok(GetMessageResponse::success(result, window))
-                    } else {
-                        let guidance = format!(
-                            "Content window is partial. Pass offset={} and source_revision=\"{}\" to continue.",
-                            window.next_offset.unwrap_or(0),
-                            window.source_revision,
-                        );
-                        Ok(GetMessageResponse::partial_with_window(
-                            result, window, guidance,
-                        ))
-                    };
-                }
-                if params.offset != 0 || params.source_revision.is_some() {
-                    return Err(MailMcpError::Validation(
-                        "Source revision mismatch. Body unavailable. Restart at offset 0.".into(),
-                    ));
-                }
-            }
-
-            if params.include_attachments_summary {
-                result.attachments = attachments;
-            }
-
-            tracing::debug!(
-                "get_message completed: message_id={}, db={} ms, locator={} ms, parse={} ms, total={} ms, include_body={}, include_attachments_summary={}",
-                row.rowid,
-                db_elapsed.as_millis(),
-                locator_elapsed.as_millis(),
-                parse_started.elapsed().as_millis(),
-                total_started.elapsed().as_millis(),
-                params.include_body,
-                params.include_attachments_summary,
-            );
-        } else {
-            return Ok(GetMessageResponse::partial(
-                result,
-                "No local message file matched this message inside the mailbox subtree. The message may not be downloaded, may only exist as a partial cache entry, or the local Mail storage layout may differ from the indexed metadata.",
-            ));
-        }
-    }
-
-    tracing::debug!(
-        "get_message completed: message_id={}, db={} ms, locator=0 ms, parse=0 ms, total={} ms, include_body={}, include_attachments_summary={}",
-        row.rowid,
-        db_elapsed.as_millis(),
-        total_started.elapsed().as_millis(),
-        params.include_body,
-        params.include_attachments_summary,
-    );
-
-    Ok(GetMessageResponse {
+fn without_body(result: GetMessageResult) -> GetMessageResponse {
+    GetMessageResponse {
         outcome: ResponseOutcome::Success,
         message: Some(result),
         window: None,
         guidance: None,
-    })
+    }
+}
+
+fn read_content(
+    path: &std::path::Path,
+    id: i64,
+    mut result: GetMessageResult,
+    params: &GetMessageParams,
+) -> Result<GetMessageResponse, MailMcpError> {
+    let (parsed, source) = match read_revision(path, Payloads::Metadata) {
+        Ok(data) => data,
+        Err(MailMcpError::BodyFileNotFound { .. }) => {
+            return Ok(GetMessageResponse::partial(
+                result,
+                "Message body file not found or unreadable. Check Mail sync status.",
+            ));
+        }
+        Err(error) => return Err(error),
+    };
+    if params.include_attachments_summary {
+        result.attachments = raw_attachments_to_meta(id, &parsed.attachments);
+    }
+    if !params.include_body {
+        return Ok(without_body(result));
+    }
+    let representation = if parsed.body_text.is_some() {
+        "plain_text"
+    } else {
+        "markdown_html"
+    };
+    let body = parsed.body_text.or_else(|| {
+        parsed
+            .body_html
+            .as_deref()
+            .map(crate::mail::html_to_markdown)
+    });
+    match body {
+        Some(text) => body_window(result, params, &text, (&source, representation)),
+        None if params.offset != 0 || params.source_revision.is_some() => {
+            Err(MailMcpError::Validation(
+                "Source revision mismatch. Body unavailable. Restart at offset 0.".into(),
+            ))
+        }
+        None => Ok(without_body(result)),
+    }
+}
+
+fn body_window(
+    mut result: GetMessageResult,
+    params: &GetMessageParams,
+    text: &str,
+    (source, representation): (&str, &str),
+) -> Result<GetMessageResponse, MailMcpError> {
+    use crate::server::content_delivery::{MAX_WINDOW_BYTES, slice_content};
+    let revision = crate::mail::revision::payload_revision(text.as_bytes(), source);
+    let window = slice_content(
+        text.as_bytes(),
+        params.offset,
+        params.limit.min(MAX_WINDOW_BYTES),
+        &revision,
+        params.source_revision.as_deref().unwrap_or(&revision),
+        representation,
+        None,
+    )?;
+    result.body = Some(text[window.offset..window.offset + window.bytes_returned].to_owned());
+    if let Some(offset) = window.next_offset {
+        let guidance = format!(
+            "Content window is partial. Pass offset={offset} and source_revision=\"{}\" to continue.",
+            window.source_revision
+        );
+        Ok(GetMessageResponse::partial_with_window(
+            result, window, guidance,
+        ))
+    } else {
+        Ok(GetMessageResponse::success(result, window))
+    }
 }
 
 /// Execute the `get_message` tool.

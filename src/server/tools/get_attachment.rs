@@ -5,14 +5,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::MailConfig;
 use crate::db::MailRepository;
-use crate::domain::{AttachmentMeta, ContentFormat};
+use crate::domain::ContentFormat;
 use crate::error::MailMcpError;
 use crate::mail::AttachmentStore;
 use crate::mail::EmlxLocator;
-use crate::mail::extract::extract_text;
-use crate::mail::parse_emlx;
+use crate::mail::filesystem_attachment_store::read_attachment;
 use crate::server::tools::ResponseOutcome;
-use crate::server::tools::message_lookup::{load_accessible_message, locate_message_file};
 
 /// Parameters for the `get_attachment_content` tool.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -114,169 +112,80 @@ pub struct GetAttachmentResult {
 /// # Errors
 ///
 /// Returns an error if the database cannot be accessed or the message file cannot be parsed.
-#[allow(clippy::too_many_lines)]
-#[allow(clippy::ptr_arg, clippy::needless_pass_by_value)]
 pub fn get_attachment_content_with_conn(
     config: &MailConfig,
     repo: &dyn MailRepository,
     locator: &EmlxLocator<'_>,
     params: GetAttachmentParams,
 ) -> Result<GetAttachmentResponse, MailMcpError> {
-    let message_id: i64 = match params.message_id.parse() {
-        Ok(id) => id,
-        Err(_) => {
-            return Err(MailMcpError::Validation(
-                "Invalid message_id format. Expected a numeric ID from search results.".to_string(),
-            ));
-        }
-    };
-
-    let (attachment_rowid, attachment_index) = match params.attachment_id.split_once(':') {
-        Some((rowid, index)) => {
-            let rowid = rowid.parse::<i64>().ok();
-            let index = index.parse::<usize>().ok();
-            match (rowid, index) {
-                (Some(rowid), Some(index)) => (rowid, index),
-                _ => {
-                    return Err(MailMcpError::Validation(
-                        "Invalid attachment_id format. Expected \"{message_id}:{attachment_index}\"."
-                            .to_string(),
-                    ));
-                }
-            }
-        }
-        None => {
-            return Err(MailMcpError::Validation(
-                "Invalid attachment_id format. Expected \"{message_id}:{attachment_index}\"."
-                    .to_string(),
-            ));
-        }
-    };
-
-    if attachment_rowid != message_id {
-        return Err(MailMcpError::Validation(
-            "attachment_id does not belong to the provided message_id.".to_string(),
-        ));
-    }
-
-    let Some(row) = load_accessible_message(config, repo, message_id)? else {
-        return Err(MailMcpError::MessageNotFound {
-            id: params.message_id,
-        });
-    };
-
-    let Some(emlx_path) = locate_message_file(locator, config, &row) else {
-        return Err(MailMcpError::Validation(
-            "Message body file not found on disk (emlx missing). The message may not be downloaded yet or the local file was deleted.".to_string(),
-        ));
-    };
-
-    let source = crate::server::content_delivery::file_source_revision(&emlx_path, "v2")?;
-    let parsed = match parse_emlx(&emlx_path) {
-        Ok(parsed) => parsed,
-        Err(error) => {
-            tracing::warn!(
-                "failed to parse message for attachment extraction: message_id={} attachment_id={} path={}: {}",
-                message_id,
-                params.attachment_id,
-                emlx_path.display(),
-                error
-            );
-            return Err(MailMcpError::Validation(
-                "Failed to parse message body file. The file may be corrupt or in an unexpected format.".to_string(),
-            ));
-        }
-    };
-
-    let Some(raw_attachment) = parsed.attachments.get(attachment_index) else {
-        return Err(MailMcpError::AttachmentNotFound {
-            id: params.attachment_id,
-            message_id: params.message_id,
-        });
-    };
-
-    let meta = AttachmentMeta {
-        id: params.attachment_id.clone(),
-        filename: raw_attachment
-            .filename
-            .clone()
-            .unwrap_or_else(|| "unnamed".to_string()),
-        mime_type: raw_attachment.mime_type.clone(),
-        size_bytes: raw_attachment.size_bytes,
-    };
-
-    let Some(content) = raw_attachment.content.as_deref() else {
-        return Err(MailMcpError::Validation(
-            "Attachment content is unavailable in the parsed message. The attachment data may be stored externally by Apple Mail or is in a format that cannot be decoded inline.".to_string(),
-        ));
-    };
-
-    let base_result = GetAttachmentResult {
-        id: meta.id.clone(),
-        filename: meta.filename.clone(),
-        content_format: ContentFormat::NotAvailable,
+    let key = attachment_key(&params)?;
+    let (attachment, revision) = read_attachment(config, repo, locator, key)?;
+    let result = GetAttachmentResult {
+        id: params.attachment_id,
+        filename: attachment.meta.filename,
+        content_format: attachment.content_format,
         content: None,
-        extraction_method: None,
+        extraction_method: attachment.extraction_method,
     };
+    let Some(text) = attachment.content else {
+        let reason = result
+            .extraction_method
+            .as_deref()
+            .unwrap_or("Extraction unavailable.")
+            .to_owned();
+        return Ok(GetAttachmentResponse::partial(result, reason));
+    };
+    let mime = &attachment.meta.mime_type;
+    let window = crate::server::content_delivery::slice_content(
+        text.as_bytes(),
+        params.offset,
+        params
+            .limit
+            .min(crate::server::content_delivery::MAX_WINDOW_BYTES),
+        &revision,
+        params.source_revision.as_deref().unwrap_or(&revision),
+        &format!("extracted_{mime}"),
+        extraction_limitations(mime),
+    )?;
+    Ok(deliver(result, &text, window))
+}
 
-    match extract_text(content, &raw_attachment.mime_type) {
-        Ok(text) => {
-            let text_bytes = text.as_bytes();
-            if crate::server::content_delivery::file_source_revision(&emlx_path, "v2")? != source {
-                return Err(MailMcpError::Validation(
-                    "Message changed while reading. Restart at offset 0.".to_owned(),
-                ));
-            }
-            let revision = crate::server::content_delivery::payload_revision(content, &source);
-            let limitations = extraction_limitations(&raw_attachment.mime_type);
-            let limit = params
-                .limit
-                .min(crate::server::content_delivery::MAX_WINDOW_BYTES);
-            let window = crate::server::content_delivery::slice_content(
-                text_bytes,
-                params.offset,
-                limit,
-                &revision,
-                params.source_revision.as_deref().unwrap_or(&revision),
-                &format!("extracted_{}", raw_attachment.mime_type),
-                limitations,
-            )?;
-            let window_text =
-                str::from_utf8(&text_bytes[window.offset..window.offset + window.bytes_returned])
-                    .unwrap_or("");
-            let result = GetAttachmentResult {
-                content_format: ContentFormat::ExtractedText,
-                content: Some(window_text.to_string()),
-                extraction_method: Some("extracted".to_string()),
-                ..base_result
-            };
-            if window.complete && limitations.is_none() {
-                Ok(GetAttachmentResponse::success(result, window))
-            } else {
-                let guidance = match window.next_offset {
-                    Some(offset) => format!(
-                        "Continue with offset={offset} and source_revision=\"{}\". {}",
-                        window.source_revision,
-                        limitations.unwrap_or("")
-                    ),
-                    None => limitations
-                        .unwrap_or("Extraction is incomplete.")
-                        .to_owned(),
-                };
-                Ok(GetAttachmentResponse::partial_with_window(
-                    result, window, guidance,
-                ))
-            }
-        }
-        Err(e) => {
-            let reason = e.to_string();
-            let result = GetAttachmentResult {
-                extraction_method: Some(reason.clone()),
-                ..base_result
-            };
-            Ok(GetAttachmentResponse::partial(result, reason))
-        }
+fn attachment_key(params: &GetAttachmentParams) -> Result<(i64, usize), MailMcpError> {
+    let message_id = crate::mail::message_lookup::parse_message_id(&params.message_id)?;
+    let (parent, index) = params
+        .attachment_id
+        .split_once(':')
+        .and_then(|(id, index)| Some((id.parse::<i64>().ok()?, index.parse::<usize>().ok()?)))
+        .ok_or_else(|| {
+            MailMcpError::Validation(
+                "Invalid attachment_id format. Expected \"{message_id}:{attachment_index}\"."
+                    .into(),
+            )
+        })?;
+    if parent != message_id {
+        return Err(MailMcpError::Validation(
+            "attachment_id does not belong to the provided message_id.".into(),
+        ));
     }
+    Ok((message_id, index))
+}
+
+fn deliver(
+    mut result: GetAttachmentResult,
+    text: &str,
+    window: crate::server::content_delivery::ContentWindow,
+) -> GetAttachmentResponse {
+    result.content = Some(text[window.offset..window.offset + window.bytes_returned].to_owned());
+    let limitation = window.extraction_limitations.as_deref().unwrap_or_default();
+    let guidance = match window.next_offset {
+        Some(offset) => format!(
+            "Continue with offset={offset} and source_revision=\"{}\". {limitation}",
+            window.source_revision
+        ),
+        None if limitation.is_empty() => return GetAttachmentResponse::success(result, window),
+        None => limitation.to_owned(),
+    };
+    GetAttachmentResponse::partial_with_window(result, window, guidance)
 }
 
 fn extraction_limitations(mime: &str) -> Option<&'static str> {

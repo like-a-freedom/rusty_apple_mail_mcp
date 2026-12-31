@@ -436,6 +436,8 @@ src/
 ├── mail.rs             ← re-exports for mail file handling
 │   ├── cache.rs        ←   account-specific path and mailbox caches
 │   ├── locator.rs      ←   emlx file path resolution
+│   ├── message_lookup.rs ← shared scope and file lookup
+│   ├── revision.rs     ←   source change detection
 │   ├── parser.rs       ←   emlx parsing
 │   ├── extractor.rs    ←   HTML text extraction
 │   ├── docx.rs         ←   .docx → text
@@ -448,8 +450,7 @@ src/
 │           ├── search_messages.rs  ← SearchMessagesParams
 │           ├── get_message.rs      ← GetMessageParams
 │           ├── get_attachment.rs   ← GetAttachmentParams
-│           ├── list_accounts.rs    ← ListAccountsParams
-│           └── message_lookup.rs   ← shared message lookup helpers
+│           └── list_accounts.rs    ← ListAccountsParams
 ├── skills.rs           ← bundled skill catalog: embedded documents, frontmatter, lookup
 └── runner.rs           ← wire everything together; start MCP server
 ```

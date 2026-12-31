@@ -42,6 +42,7 @@ A structured error carries `error_kind`, `message`, and `guidance`.
 - A malformed, unreadable or unknown-key `config.yaml` stops mail commands with `config_error`
   and exit 5. Check the file beside the executable first, then the home configuration.
   Set a nonempty `apple_mail_account` when scoping. Null and blank values are rejected.
+- For `io_failure` while reading an attachment, check file access and local Mail sync.
 - Retry a database lock after a delay. A SQLite open failure can also surface as
   `internal_error`. Check the exact path and read permissions before retrying.
 - Account IDs in Scope and account Filters are literal. Use the spelling from discovery.

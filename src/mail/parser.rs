@@ -57,7 +57,7 @@ pub struct RawAttachment {
 ///
 /// Returns [`MailMcpError`] if the file cannot be read or parsed.
 pub fn parse_emlx(path: &Path) -> Result<ParsedEmail, MailMcpError> {
-    parse_emlx_internal(path, true)
+    parse_emlx_internal(path, Payloads::All)
 }
 
 /// Parse an `.emlx` file while skipping attachment byte copies.
@@ -66,7 +66,7 @@ pub fn parse_emlx(path: &Path) -> Result<ParsedEmail, MailMcpError> {
 ///
 /// Returns [`MailMcpError`] if the file cannot be read or parsed.
 pub fn parse_emlx_without_attachment_content(path: &Path) -> Result<ParsedEmail, MailMcpError> {
-    parse_emlx_internal(path, false)
+    parse_emlx_internal(path, Payloads::Metadata)
 }
 
 /// Hard cap on .emlx file size read into memory (256 MiB).
@@ -85,35 +85,57 @@ pub(crate) const MAX_EXTERNAL_ATTACHMENT_BYTES: u64 = 256 * 1024 * 1024;
 /// Returns [`MailMcpError::BodyFileNotFound`] when the file is missing and
 /// [`MailMcpError::Validation`] when the file exceeds `max_bytes`.
 fn read_file_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, MailMcpError> {
-    let len = match std::fs::metadata(path) {
-        Ok(meta) => meta.len(),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(MailMcpError::BodyFileNotFound {
-                path: path.to_path_buf(),
-            });
+    use std::io::Read;
+    let file = fs::File::open(path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            MailMcpError::BodyFileNotFound {
+                path: path.to_owned(),
+            }
+        } else {
+            MailMcpError::Io(error)
         }
-        Err(e) => return Err(MailMcpError::Io(e)),
+    })?;
+    let too_large = || {
+        MailMcpError::Validation(format!(
+            "File is too large to read into memory (limit {max_bytes} bytes)."
+        ))
     };
+    let len = file.metadata()?.len();
     if len > max_bytes {
-        return Err(MailMcpError::Validation(format!(
-            "File {} is too large to read into memory ({} bytes, limit {max_bytes} bytes).",
-            path.display(),
-            len
-        )));
+        return Err(too_large());
     }
-    match std::fs::read(path) {
-        Ok(bytes) => Ok(bytes),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(MailMcpError::BodyFileNotFound {
-            path: path.to_path_buf(),
-        }),
-        Err(e) => Err(MailMcpError::Io(e)),
+    let mut bytes = Vec::with_capacity(len as usize);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(too_large());
     }
+    Ok(bytes)
 }
 
-fn parse_emlx_internal(
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Payloads {
+    Metadata,
+    Only(usize),
+    All,
+}
+
+pub(crate) fn read_revision(
     path: &Path,
-    include_attachment_content: bool,
-) -> Result<ParsedEmail, MailMcpError> {
+    payloads: Payloads,
+) -> Result<(ParsedEmail, String), MailMcpError> {
+    use super::revision::file_source_revision;
+    let source = file_source_revision(path, "v2")?;
+    let parsed = parse_emlx_internal(path, payloads)?;
+    if file_source_revision(path, "v2")? != source {
+        return Err(MailMcpError::Validation(
+            "Message changed while reading. Restart at offset 0.".into(),
+        ));
+    }
+    Ok((parsed, source))
+}
+
+fn parse_emlx_internal(path: &Path, payloads: Payloads) -> Result<ParsedEmail, MailMcpError> {
     let file_bytes = read_file_bounded(path, MAX_EMLX_BYTES)?;
 
     let header_end = file_bytes.iter().position(|b| *b == b'\n').ok_or_else(|| {
@@ -170,7 +192,12 @@ fn parse_emlx_internal(
         }
     }
     let external = std::cell::LazyCell::new(|| external_files(path));
-    for attachment in message.attachments() {
+    for (index, attachment) in message.attachments().enumerate() {
+        let include_attachment_content = match payloads {
+            Payloads::Metadata => false,
+            Payloads::Only(requested) => requested == index,
+            Payloads::All => true,
+        };
         let filename = attachment.attachment_name().map(ToString::to_string);
 
         // Get MIME type as string
@@ -186,7 +213,7 @@ fn parse_emlx_internal(
             .filter(|name| data.is_empty() && names.get(*name) == Some(&1))
             .and_then(|name| external.as_ref()?.get(name)?.as_deref());
         let (size_bytes, content) =
-            resolve_attachment_payload(file, data.as_ref(), include_attachment_content);
+            resolve_attachment_payload(file, data.as_ref(), include_attachment_content)?;
 
         // Check if inline based on content disposition
         let is_inline = attachment
@@ -213,42 +240,22 @@ fn resolve_attachment_payload(
     external_path: Option<&Path>,
     embedded_bytes: &[u8],
     include_attachment_content: bool,
-) -> (u64, Option<Vec<u8>>) {
+) -> Result<(u64, Option<Vec<u8>>), MailMcpError> {
     if !embedded_bytes.is_empty() {
-        return (
+        return Ok((
             embedded_bytes.len() as u64,
             include_attachment_content.then(|| embedded_bytes.to_vec()),
-        );
+        ));
     }
-
-    if let Some(external_path) = external_path {
-        let size_bytes = fs::metadata(external_path)
-            .map(|meta| meta.len())
-            .unwrap_or(0);
-        let content = if include_attachment_content {
-            // Fail soft like the previous `fs::read(..).ok()`, but bounded: an
-            // oversized external file is reported as size without content.
-            match read_file_bounded(external_path, MAX_EXTERNAL_ATTACHMENT_BYTES) {
-                Ok(bytes) => Some(bytes),
-                Err(MailMcpError::Validation(msg)) => {
-                    tracing::warn!("attachment content skipped: {msg}");
-                    None
-                }
-                Err(_) => None,
-            }
-        } else {
-            None
-        };
-
-        if size_bytes > 0 || content.is_some() {
-            let resolved_size = content
-                .as_ref()
-                .map_or(size_bytes, |bytes| bytes.len() as u64);
-            return (resolved_size, content);
-        }
+    let Some(path) = external_path else {
+        return Ok((0, None));
+    };
+    let size = fs::metadata(path)?.len();
+    if !include_attachment_content || size > MAX_EXTERNAL_ATTACHMENT_BYTES {
+        return Ok((size, None));
     }
-
-    (0, None)
+    let bytes = read_file_bounded(path, MAX_EXTERNAL_ATTACHMENT_BYTES)?;
+    Ok((bytes.len() as u64, Some(bytes)))
 }
 
 // Mail may number attachment directories by MIME part or by attachment.

@@ -8,6 +8,14 @@ use crate::db::MessageRow;
 use crate::error::MailMcpError;
 use crate::mail::EmlxLocator;
 
+pub(crate) fn parse_message_id(id: &str) -> Result<i64, MailMcpError> {
+    id.parse().map_err(|_| {
+        MailMcpError::Validation(
+            "Invalid message_id format. Expected a numeric ID from search results.".into(),
+        )
+    })
+}
+
 /// Load a message row only if it exists and belongs to an allowed account.
 ///
 /// Out-of-scope messages return `Ok(None)` so callers cannot distinguish

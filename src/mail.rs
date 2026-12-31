@@ -7,9 +7,11 @@ pub mod extract;
 pub mod extractor;
 pub mod filesystem_attachment_store;
 pub mod locator;
+pub(crate) mod message_lookup;
 pub mod parser;
 pub mod pdf;
 pub mod pptx;
+pub(crate) mod revision;
 pub mod xlsx;
 
 pub use attachment_store::{AttachmentStore, FakeAttachmentStore};

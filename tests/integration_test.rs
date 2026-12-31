@@ -968,3 +968,46 @@ fn get_message_uses_cache_for_repeated_calls() {
             .contains("Hello from emlx body")
     );
 }
+
+#[test]
+fn filesystem_store_resolves_attachments_from_the_index() {
+    use rusty_apple_mail_mcp::mail::AttachmentStore;
+    // The standalone store reads startup configuration. Isolate HOME without mutating
+    // process-wide environment variables while other tests are running.
+    if std::env::var_os("MAIL_STORE_TEST_CHILD").is_none() {
+        let home = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "filesystem_store_resolves_attachments_from_the_index",
+            ])
+            .env_clear()
+            .env("HOME", home.path())
+            .env("MAIL_STORE_TEST_CHILD", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let (_home, config) = make_test_config();
+    seed_emlx_in_account(
+        &config,
+        "account-a",
+        "INBOX",
+        1,
+        concat!(
+            "Message-ID: <msg1@mail>\nMIME-Version: 1.0\nContent-Type: multipart/mixed; boundary=b\n\n",
+            "--b\nContent-Type: text/plain\n\nBody\n",
+            "--b\nContent-Type: text/plain\nContent-Disposition: attachment; filename=notes.txt\n\nNotes\n--b--\n"
+        ),
+    );
+    let store = FilesystemAttachmentStore::new(&config.mail_directory);
+    let attachment = store.get_attachment(1, 0).expect("filesystem attachment");
+    assert_eq!(attachment.meta.id, "1:0");
+    assert_eq!(attachment.meta.filename, "notes.txt");
+    assert_eq!(attachment.content.as_deref(), Some("Notes"));
+    std::assert_matches!(
+        store.get_attachment(1, 1),
+        Err(MailMcpError::AttachmentNotFound { .. })
+    );
+}
