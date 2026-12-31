@@ -1,0 +1,53 @@
+name: Update Homebrew
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        type: string
+        required: true
+    secrets:
+      HOMEBREW_TAP_KEY:
+        required: true
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Expected latest stable tag (optional)
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+concurrency: apple-mail-formula
+
+jobs:
+  publish:
+    if: github.event_name == 'release' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: like-a-freedom/homebrew-tap
+          ref: main
+          ssh-key: ${{ secrets.HOMEBREW_TAP_KEY }}
+      - name: Verify the release and update the formula
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          python3 -B -m unittest discover -s tests
+          python3 scripts/update.py
+      - name: Publish the formula
+        run: |
+          formula=Formula/rusty-apple-mail-mcp.rb
+          ruby -c "$formula"
+          git diff --check
+          if git diff --quiet -- "$formula"; then
+            git push --dry-run origin HEAD:main
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Update rusty-apple-mail-mcp to the latest stable release" -- "$formula"
+          git push origin HEAD:main

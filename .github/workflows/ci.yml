@@ -2,7 +2,7 @@ name: Build and Release
 
 on:
   release:
-    types: [created]
+    types: [published]
   workflow_dispatch:
   pull_request:
     branches: [main, master]
@@ -110,3 +110,12 @@ jobs:
             app/${{ matrix.platform.target }}/${{ matrix.platform.bin }}.sha256
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  homebrew:
+    needs: build_binaries
+    if: github.event_name == 'release' && !github.event.release.prerelease
+    uses: ./.github/workflows/homebrew.yml
+    with:
+      tag: ${{ github.event.release.tag_name }}
+    secrets:
+      HOMEBREW_TAP_KEY: ${{ secrets.HOMEBREW_TAP_KEY }}
