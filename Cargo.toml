@@ -9,7 +9,7 @@ name = "rusty_apple_mail_mcp"
 path = "src/main.rs"
 
 [dependencies]
-rmcp = { version = "3.17.1", default-features = false, features = ["server", "macros", "transport-io", "base64", "skill-digest"] }
+rmcp = { version = "3.17.1", default-features = false, features = ["server", "transport-io"] }
 tokio = { version = "1.55.1", features = [
   "rt-multi-thread",
   "macros",
@@ -28,9 +28,9 @@ dirs = "7.0.0"
 walkdir = "3.1.1"
 mail-parser = "1.1.2"
 schemars = "1.2.3"
-scraper = "0.29.0"
+scraper = { version = "0.29.0", default-features = false }
 zip = { version = "9.10.1", default-features = false, features = ["deflate"] }
-quick-xml = { version = "0.43.0", features = ["serialize"] }
+quick-xml = "0.43.0"
 lopdf = { version = "0.48.0", default-features = false, features = ["rayon", "time"] }
 clap = { version = "4.6.10", features = ["derive", "env"] }
 serde-saphyr = { version = "3.2.0", default-features = false, features = ["deserialize"] }
