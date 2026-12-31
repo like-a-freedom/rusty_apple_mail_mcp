@@ -145,9 +145,14 @@ fn process_children_text(node: scraper::ElementRef<'_>, output: &mut String) {
                 }
             }
             Node::Text(text) => {
-                let trimmed = text.trim();
-                if !trimmed.is_empty() {
-                    output.push_str(trimmed);
+                for ch in text.chars() {
+                    if ch.is_whitespace() {
+                        if !output.ends_with(char::is_whitespace) && !output.is_empty() {
+                            output.push(' ');
+                        }
+                    } else {
+                        output.push(ch);
+                    }
                 }
             }
             _ => {}

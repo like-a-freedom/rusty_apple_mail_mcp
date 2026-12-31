@@ -74,8 +74,9 @@ lookup ends with `has_more` false.
 If a local file cannot be matched within the account, report the missing content.
 A partial response without a continuation offset cannot be resumed.
 
-When `outcome` is `partial`, continue the same message with the returned `window.next_offset` and
-`window.source_revision`. For exhaustive work, close every required window.
+Continue only when `window.next_offset` is present. Pass it with the returned
+`window.source_revision`. Restart at offset 0 if the source changed. HTML-only bodies
+use `markdown_html`. For exhaustive work, close every required window.
 
 Done when: no claim rests on a partial window you have not closed.
 
@@ -85,7 +86,10 @@ Attachment IDs come from `get-message` output and look like `{message_id}:{index
 `get-attachment`.
 
 `window.complete` describes delivery. The extracted text can still be lossy, so read
-`window.extraction_limitations` separately.
+`window.extraction_limitations` separately. A PDF, PPTX or XLSX can return `partial`
+with `complete: true` and no next offset. Report the limitation and stop paging.
+For XLSX only `xl/worksheets/sheet1.xml` is extracted. It can differ from the first visible sheet.
+If an external attachment cannot be matched safely, report it as unavailable.
 
 Done when: every attachment you cite is complete for delivery, partial with its continuation
 closed, or reported with its extraction limitation.

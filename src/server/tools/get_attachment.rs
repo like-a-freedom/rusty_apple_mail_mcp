@@ -171,6 +171,7 @@ pub fn get_attachment_content_with_conn(
         ));
     };
 
+    let source = crate::server::content_delivery::file_source_revision(&emlx_path, "v2")?;
     let parsed = match parse_emlx(&emlx_path) {
         Ok(parsed) => parsed,
         Err(error) => {
@@ -221,7 +222,13 @@ pub fn get_attachment_content_with_conn(
     match extract_text(content, &raw_attachment.mime_type) {
         Ok(text) => {
             let text_bytes = text.as_bytes();
-            let revision = crate::server::content_delivery::file_source_revision(&emlx_path, "v1");
+            if crate::server::content_delivery::file_source_revision(&emlx_path, "v2")? != source {
+                return Err(MailMcpError::Validation(
+                    "Message changed while reading. Restart at offset 0.".to_owned(),
+                ));
+            }
+            let revision = crate::server::content_delivery::payload_revision(content, &source);
+            let limitations = extraction_limitations(&raw_attachment.mime_type);
             let limit = params
                 .limit
                 .min(crate::server::content_delivery::MAX_WINDOW_BYTES);
@@ -232,7 +239,7 @@ pub fn get_attachment_content_with_conn(
                 &revision,
                 params.source_revision.as_deref().unwrap_or(&revision),
                 &format!("extracted_{}", raw_attachment.mime_type),
-                None,
+                limitations,
             )?;
             let window_text =
                 str::from_utf8(&text_bytes[window.offset..window.offset + window.bytes_returned])
@@ -243,14 +250,19 @@ pub fn get_attachment_content_with_conn(
                 extraction_method: Some("extracted".to_string()),
                 ..base_result
             };
-            if window.complete {
+            if window.complete && limitations.is_none() {
                 Ok(GetAttachmentResponse::success(result, window))
             } else {
-                let guidance = format!(
-                    "Content window is partial. Pass offset={} and source_revision=\"{}\" to continue.",
-                    window.next_offset.unwrap_or(0),
-                    window.source_revision,
-                );
+                let guidance = match window.next_offset {
+                    Some(offset) => format!(
+                        "Continue with offset={offset} and source_revision=\"{}\". {}",
+                        window.source_revision,
+                        limitations.unwrap_or("")
+                    ),
+                    None => limitations
+                        .unwrap_or("Extraction is incomplete.")
+                        .to_owned(),
+                };
                 Ok(GetAttachmentResponse::partial_with_window(
                     result, window, guidance,
                 ))
@@ -264,6 +276,21 @@ pub fn get_attachment_content_with_conn(
             };
             Ok(GetAttachmentResponse::partial(result, reason))
         }
+    }
+}
+
+fn extraction_limitations(mime: &str) -> Option<&'static str> {
+    match mime {
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => Some(
+            "Only xl/worksheets/sheet1.xml is extracted as CSV, which may differ from workbook display order. Other worksheets, formulas and formatting are not represented.",
+        ),
+        "application/pdf" => Some(
+            "Text extraction omits images and may lose reading order and layout. Scanned pages require OCR.",
+        ),
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation" => {
+            Some("Slide text is extracted. Images, diagrams and visual layout are not represented.")
+        }
+        _ => None,
     }
 }
 
@@ -714,11 +741,23 @@ mod tests {
             .join("2")
             .join("Test Document.docx");
         fs::create_dir_all(attachment_path.parent().unwrap()).unwrap();
-        fs::write(&attachment_path, docx_bytes).unwrap();
+        fs::write(&attachment_path, &docx_bytes).unwrap();
 
         let response =
-            get_attachment_content_with_conn(&config, &repo, &test_locator(), params).unwrap();
+            get_attachment_content_with_conn(&config, &repo, &test_locator(), params.clone())
+                .unwrap();
 
+        let revision = response.window.as_ref().unwrap().source_revision.clone();
+        let mut changed = docx_bytes;
+        changed.extend_from_slice(b"changed external payload");
+        fs::write(&attachment_path, changed).unwrap();
+        let continued = GetAttachmentParams {
+            source_revision: Some(revision),
+            ..params
+        };
+        let stale = get_attachment_content_with_conn(&config, &repo, &test_locator(), continued)
+            .unwrap_err();
+        assert!(stale.to_string().contains("revision mismatch"));
         assert_eq!(response.outcome, ResponseOutcome::Success);
         let attachment = response.attachment.expect("attachment result");
         assert_eq!(attachment.content_format, ContentFormat::ExtractedText);
@@ -732,5 +771,54 @@ mod tests {
             content.contains("Attachment payload"),
             "unexpected content: {content}"
         );
+    }
+    #[test]
+    fn xlsx_window_when_delivery_complete_then_discloses_missing_sheets() {
+        use std::io::{Cursor, Write};
+        let (_db, repo) = make_test_repo();
+        let home = TempDir::new().unwrap();
+        let config = make_test_config(&home, None);
+        let dir = home.path().join("V10/account-a/INBOX.mbox");
+        fs::create_dir_all(dir.join("Messages")).unwrap();
+        let email = "Content-Type: multipart/mixed; boundary=b\n\n--b\nContent-Type: text/plain\n\nBody\n--b\nContent-Type: application/vnd.openxmlformats-officedocument.spreadsheetml.sheet\nContent-Disposition: attachment; filename=test.xlsx\n\n\n--b--\n";
+        fs::write(
+            dir.join("Messages/1.emlx"),
+            format!("{}\n{email}", email.len()),
+        )
+        .unwrap();
+        let mut archive = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for (sheet, value) in [(1, 111), (2, 222)] {
+            archive
+                .start_file(
+                    format!("xl/worksheets/sheet{sheet}.xml"),
+                    zip::write::SimpleFileOptions::default(),
+                )
+                .unwrap();
+            write!(archive,"<worksheet><sheetData><row><c r=\"A1\"><v>{value}</v></c></row></sheetData></worksheet>").unwrap();
+        }
+        let path = dir.join("Attachments/1/1/test.xlsx");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, archive.finish().unwrap().into_inner()).unwrap();
+        let params = GetAttachmentParams {
+            message_id: "1".into(),
+            attachment_id: "1:0".into(),
+            offset: 0,
+            limit: 8192,
+            source_revision: None,
+        };
+        let response =
+            get_attachment_content_with_conn(&config, &repo, &test_locator(), params).unwrap();
+        assert_eq!(response.outcome, ResponseOutcome::Partial);
+        let window = response.window.unwrap();
+        assert!(window.complete);
+        assert!(window.next_offset.is_none());
+        assert!(
+            window
+                .extraction_limitations
+                .unwrap()
+                .contains("xl/worksheets/sheet1.xml")
+        );
+        assert!(response.guidance.unwrap().contains("Other worksheets"));
+        assert_eq!(response.attachment.unwrap().content.as_deref(), Some("111"));
     }
 }

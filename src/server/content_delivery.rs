@@ -51,20 +51,30 @@ pub fn compute_source_revision(
     format!("{size}:{mtime_secs}.{mtime_nanos}:{extraction_version}")
 }
 
-pub(crate) fn file_source_revision(path: &Path, extraction_version: &str) -> String {
-    let (size, mtime_secs, mtime_nanos) = std::fs::metadata(path)
-        .map(|metadata| {
-            let modified = metadata
-                .modified()
-                .ok()
-                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-                .map_or((0, 0), |duration| {
-                    (duration.as_secs(), duration.subsec_nanos())
-                });
-            (metadata.len(), modified.0, modified.1)
-        })
-        .unwrap_or((0, 0, 0));
-    compute_source_revision(size, mtime_secs, mtime_nanos, extraction_version)
+pub(crate) fn file_source_revision(
+    path: &Path,
+    extraction_version: &str,
+) -> Result<String, crate::error::MailMcpError> {
+    let metadata = std::fs::metadata(path)?;
+    let modified = metadata
+        .modified()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|error| crate::error::MailMcpError::Config(error.to_string()))?;
+    Ok(compute_source_revision(
+        metadata.len(),
+        modified.as_secs(),
+        modified.subsec_nanos(),
+        extraction_version,
+    ))
+}
+
+/// Weak payload identity for continuation, including externally stored attachments.
+/// This is a change detector, never an authorization token.
+pub(crate) fn payload_revision(content: &[u8], source: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    content.hash(&mut hasher);
+    format!("{source}:{:016x}", hasher.finish())
 }
 
 /// Slice canonical normalized content into a bounded Window.
@@ -187,6 +197,12 @@ impl From<DeliveryError> for crate::error::MailMcpError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn revision_when_file_is_missing_then_returns_an_error() {
+        let home = tempfile::tempdir().unwrap();
+        assert!(file_source_revision(&home.path().join("missing"), "v2").is_err());
+    }
 
     const TEST_REVISION: &str = "100:1700000000.0:v1";
 

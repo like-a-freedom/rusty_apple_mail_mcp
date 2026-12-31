@@ -27,7 +27,6 @@ dirs = "7.0.0"
 walkdir = "3.1.1"
 mail-parser = "1.1.2"
 schemars = "1.2.3"
-lru = "0.19.3"
 scraper = "0.29.0"
 zip = { version = "9.10.1", default-features = false, features = ["deflate"] }
 quick-xml = { version = "0.43.0", features = ["serialize"] }

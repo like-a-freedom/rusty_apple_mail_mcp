@@ -1,11 +1,7 @@
 //! `get_message` tool implementation.
 
-use lru::LruCache;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::num::NonZeroUsize;
-use std::sync::LazyLock;
-use std::sync::Mutex;
 use std::time::Instant;
 
 use crate::config::MailConfig;
@@ -17,22 +13,6 @@ use crate::mail::EmlxLocator;
 use crate::mail::{parse_emlx_without_attachment_content, raw_attachments_to_meta};
 use crate::server::tools::ResponseOutcome;
 use crate::server::tools::message_lookup::{load_accessible_message, locate_message_file};
-
-/// LRU cache for parsed .emlx bodies keyed by resolved path.
-static BODY_CACHE: LazyLock<Mutex<LruCache<std::path::PathBuf, CachedMessage>>> =
-    LazyLock::new(|| {
-        Mutex::new(LruCache::new(
-            const { NonZeroUsize::new(256).expect("cache size") },
-        ))
-    });
-
-#[derive(Clone)]
-struct CachedMessage {
-    source_revision: String,
-    body_text: Option<String>,
-    body_html: Option<String>,
-    attachments: Vec<AttachmentMeta>,
-}
 
 /// Parameters for the `get_message` tool.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -155,9 +135,6 @@ pub struct GetMessageResult {
 ///
 /// Returns an error if the database cannot be accessed or the message file cannot be parsed.
 ///
-/// # Panics
-///
-/// May panic if the internal LRU cache lock cannot be acquired.
 #[allow(clippy::too_many_lines)]
 #[allow(clippy::ptr_arg, clippy::needless_pass_by_value)]
 pub fn get_message_with_conn(
@@ -185,7 +162,11 @@ pub fn get_message_with_conn(
 
     let epoch_offset_s = repo.detect_epoch_offset()?;
 
-    let recipients = repo.get_recipients(message_id)?;
+    let recipients = if params.include_recipients {
+        repo.get_recipients(message_id)?
+    } else {
+        Vec::new()
+    };
     let db_elapsed = db_started.elapsed();
 
     let mut to = Vec::new();
@@ -230,57 +211,52 @@ pub fn get_message_with_conn(
 
         if let Some(ref path) = emlx_path {
             let parse_started = Instant::now();
-            let revision = crate::server::content_delivery::file_source_revision(path, "v1");
-            let cached = {
-                let mut cache = BODY_CACHE.lock().expect("body cache lock");
-                cache
-                    .get(path)
-                    .filter(|cached| cached.source_revision == revision)
-                    .cloned()
-            };
-
-            let (body_text, body_html, attachments) = if let Some(cached) = cached {
-                (cached.body_text, cached.body_html, cached.attachments)
-            } else {
-                match parse_emlx_without_attachment_content(path) {
-                    Ok(parsed) => {
-                        let attachments = raw_attachments_to_meta(row.rowid, &parsed.attachments);
-                        let cached = CachedMessage {
-                            source_revision: revision.clone(),
-                            body_text: parsed.body_text,
-                            body_html: parsed.body_html,
-                            attachments,
-                        };
-                        let mut cache = BODY_CACHE.lock().expect("body cache lock");
-                        cache.put(path.clone(), cached.clone());
-                        (cached.body_text, cached.body_html, cached.attachments)
-                    }
-                    Err(MailMcpError::BodyFileNotFound { .. }) => {
-                        return Ok(GetMessageResponse::partial(
-                            result,
-                            "Message body file not found on disk (emlx missing). The message index entry exists but the local file may have been deleted or not yet downloaded. Try another message or check Mail sync status.",
-                        ));
-                    }
-                    Err(error) => {
-                        tracing::warn!(
-                            "failed to parse emlx for message_id={} mailbox={}: {}",
-                            row.rowid,
-                            row.mailbox_url.as_deref().unwrap_or("unknown"),
-                            error
-                        );
-                        return Ok(GetMessageResponse::partial(
-                            result,
-                            "Message metadata was loaded, but the body could not be parsed from the local message file.",
-                        ));
-                    }
+            let revision = crate::server::content_delivery::file_source_revision(path, "v2")?;
+            let (body_text, body_html, attachments) = match parse_emlx_without_attachment_content(
+                path,
+            ) {
+                Ok(parsed) => (
+                    parsed.body_text,
+                    parsed.body_html,
+                    raw_attachments_to_meta(row.rowid, &parsed.attachments),
+                ),
+                Err(MailMcpError::BodyFileNotFound { .. }) => {
+                    return Ok(GetMessageResponse::partial(
+                        result,
+                        "Message body file not found on disk (emlx missing). The message index entry exists but the local file may have been deleted or not yet downloaded. Try another message or check Mail sync status.",
+                    ));
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        "failed to parse emlx for message_id={} mailbox={}: {}",
+                        row.rowid,
+                        row.mailbox_url.as_deref().unwrap_or("unknown"),
+                        error
+                    );
+                    return Ok(GetMessageResponse::partial(
+                        result,
+                        "Message metadata was loaded, but the body could not be parsed from the local message file.",
+                    ));
                 }
             };
+            if crate::server::content_delivery::file_source_revision(path, "v2")? != revision {
+                return Err(MailMcpError::Validation(
+                    "Message changed while reading. Restart at offset 0.".to_owned(),
+                ));
+            }
 
             if params.include_body {
+                let representation = if body_text.is_some() {
+                    "plain_text"
+                } else {
+                    "markdown_html"
+                };
                 let normalized_body =
                     body_text.or_else(|| body_html.as_deref().map(crate::mail::html_to_markdown));
                 if let Some(body) = normalized_body {
                     let body_bytes = body.as_bytes();
+                    let revision =
+                        crate::server::content_delivery::payload_revision(body_bytes, &revision);
                     let limit = params
                         .limit
                         .min(crate::server::content_delivery::MAX_WINDOW_BYTES);
@@ -290,7 +266,7 @@ pub fn get_message_with_conn(
                         limit,
                         &revision,
                         params.source_revision.as_deref().unwrap_or(&revision),
-                        "plain_text",
+                        representation,
                         None,
                     )?;
                     let window_text = str::from_utf8(
@@ -660,33 +636,107 @@ mod tests {
     }
 
     #[test]
-    fn body_cache_stores_parsed_messages() {
-        use super::BODY_CACHE;
-
-        let test_path = std::path::PathBuf::from("/tmp/test.emlx");
-        let cached = CachedMessage {
-            source_revision: "test-revision".to_string(),
-            body_text: Some("cached text".to_string()),
-            body_html: Some("<html>cached</html>".to_string()),
-            attachments: vec![],
+    fn html_message_when_source_changes_then_returns_fresh_content_and_provenance() {
+        let (_db, repo) = make_test_repo();
+        let home = TempDir::new().unwrap();
+        let config = make_test_config(&home, None);
+        let dir = home.path().join("V10/account-a/INBOX.mbox/Messages");
+        fs::create_dir_all(&dir).unwrap();
+        let read = || {
+            get_message_with_conn(
+                &config,
+                &repo,
+                &test_locator(),
+                GetMessageParams {
+                    message_id: "1".into(),
+                    include_body: true,
+                    include_attachments_summary: false,
+                    include_recipients: false,
+                    offset: 0,
+                    limit: 8192,
+                    source_revision: None,
+                },
+            )
+            .unwrap()
         };
-
-        // Insert into cache
-        {
-            let mut cache = BODY_CACHE.lock().expect("lock");
-            cache.put(test_path.clone(), cached.clone());
-        }
-
-        // Retrieve from cache
-        {
-            let mut cache = BODY_CACHE.lock().expect("lock");
-            let retrieved = cache.get(&test_path).expect("cached entry");
-            assert_eq!(retrieved.body_text, Some("cached text".to_string()));
-            assert_eq!(retrieved.body_html, Some("<html>cached</html>".to_string()));
+        for body in ["Original", "Changed"] {
+            let email = format!("Content-Type: text/html; charset=utf-8\n\n<p>{body}</p>");
+            fs::write(dir.join("1.emlx"), format!("{}\n{email}", email.len())).unwrap();
+            let response = read();
+            assert_eq!(response.window.unwrap().representation, "markdown_html");
+            assert!(response.message.unwrap().body.unwrap().contains(body));
         }
     }
 
-    // Serialization tests
+    #[test]
+    fn body_continuation_when_size_and_mtime_unchanged_then_rejects_replacement() {
+        let (_db, repo) = make_test_repo();
+        let home = TempDir::new().unwrap();
+        let config = make_test_config(&home, None);
+        let dir = home.path().join("V10/account-a/INBOX.mbox/Messages");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("1.emlx");
+        let write = |body| {
+            let email = format!("Content-Type: text/plain\n\n{body}");
+            fs::write(&path, format!("{}\n{email}", email.len())).unwrap();
+        };
+        write("Original");
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        let params = GetMessageParams {
+            message_id: "1".into(),
+            include_body: true,
+            include_attachments_summary: false,
+            include_recipients: false,
+            offset: 0,
+            limit: 4,
+            source_revision: None,
+        };
+        let first = get_message_with_conn(&config, &repo, &test_locator(), params.clone())
+            .unwrap()
+            .window
+            .unwrap();
+        write("Replaced");
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(modified))
+            .unwrap();
+        let next = GetMessageParams {
+            offset: first.next_offset.unwrap(),
+            source_revision: Some(first.source_revision),
+            ..params
+        };
+        let error = get_message_with_conn(&config, &repo, &test_locator(), next).unwrap_err();
+        assert!(error.to_string().contains("revision mismatch"));
+    }
+
+    #[test]
+    fn html_message_when_inline_elements_then_preserves_spaces() {
+        let (_db, repo) = make_test_repo();
+        let home = TempDir::new().unwrap();
+        let config = make_test_config(&home, None);
+        let dir = home.path().join("V10/account-a/INBOX.mbox/Messages");
+        fs::create_dir_all(&dir).unwrap();
+        let email = "Content-Type: text/html\n\n<p>Hello <span>world</span> today</p><p>spl<span>it</span> word</p>";
+        fs::write(dir.join("1.emlx"), format!("{}\n{email}", email.len())).unwrap();
+        let params = GetMessageParams {
+            message_id: "1".into(),
+            include_body: true,
+            include_attachments_summary: false,
+            include_recipients: false,
+            offset: 0,
+            limit: 8192,
+            source_revision: None,
+        };
+        let body = get_message_with_conn(&config, &repo, &test_locator(), params)
+            .unwrap()
+            .message
+            .unwrap()
+            .body
+            .unwrap();
+        assert_eq!(body, "Hello world today\n\nsplit word");
+    }
 
     #[test]
     fn message_id_header_none_is_omitted() {
