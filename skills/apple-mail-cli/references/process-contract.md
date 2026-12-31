@@ -35,8 +35,10 @@ A structured error carries `error_kind`, `message`, and `guidance`.
 - Fix bad parameters directly when the kind says the arguments are wrong. `bad_limit` covers a
   search limit outside 1–100 or a zero content limit. Message and attachment windows
   default to 8192 bytes and cap the target at 65536. A small window can expand to fit
-  one complete UTF-8 character. `usage_error` covers `--subject-match literal` with a
-  missing, empty, or whitespace-only `--subject-query`: literal matching never falls back to tokens.
+  one complete UTF-8 character.
+- `--subject-match literal` alone returns `missing_filter`. With another filter, omitting
+  `--subject-query` returns `usage_error`. An empty or whitespace-only subject also returns
+  `usage_error` in literal mode.
 - `total_matches` appears only when you passed `--include-total`. It counts matching index rows, not
   returned messages or bodies, so a Page can hold fewer rows than the count.
 - Broaden the query only after `outcome: "not_found"` on a first Page (offset 0) proves the current

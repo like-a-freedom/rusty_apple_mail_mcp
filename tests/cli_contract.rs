@@ -839,6 +839,15 @@ fn search_when_literal_has_no_nonblank_subject_then_rejects_input() {
         &["--subject-match", "literal"],
     );
     assert_eq!(missing["error_kind"], "missing_filter", "{missing}");
+    let missing_subject = run_search_failure(
+        &mail_directory,
+        &mail_version,
+        &["--subject-match", "literal", "--sender", "alice"],
+    );
+    assert_eq!(
+        missing_subject["error_kind"], "usage_error",
+        "{missing_subject}"
+    );
 
     // An empty or whitespace-only subject can never become a literal match:
     // degrading it to tokens would silently widen the search.

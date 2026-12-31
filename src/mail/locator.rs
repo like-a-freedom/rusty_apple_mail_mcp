@@ -200,7 +200,7 @@ impl<'a> EmlxLocator<'a> {
             .chain(direct)
             .chain(indexed)
         {
-            if let Some(full) = complete_sibling(&path)
+            if let Some(full) = complete_sibling(dir, &path)?
                 && request.accepts(dir, &full)?
             {
                 return Ok(Some(full));
@@ -492,12 +492,26 @@ fn hashed_data_bucket_segments(candidate_id: &str) -> Option<Vec<String>> {
     )
 }
 
-fn complete_sibling(path: &Path) -> Option<PathBuf> {
+fn complete_sibling(dir: &Path, path: &Path) -> std::io::Result<Option<PathBuf>> {
     if !is_partial(path) {
-        return None;
+        return Ok(None);
     }
-    let stem = super::parser::emlx_message_storage_id(path)?;
-    Some(path.with_file_name(format!("{stem}.emlx")))
+    let (Some(parent), Some(stem)) = (path.parent(), super::parser::emlx_message_storage_id(path))
+    else {
+        return Ok(None);
+    };
+    if !is_local_file_tree(dir, parent) {
+        return Ok(None);
+    }
+    // Keep the on-disk spelling even on case-insensitive volumes.
+    let full = format!("{stem}.emlx");
+    for entry in fs::read_dir(parent)? {
+        let entry = entry?;
+        if entry.file_name().eq_ignore_ascii_case(&full) {
+            return Ok(Some(entry.path()));
+        }
+    }
+    Ok(None)
 }
 
 fn build_mailbox_index(mailbox_dir: &Path) -> std::io::Result<MailboxIndex> {
@@ -1536,9 +1550,11 @@ mod tests {
             )
         };
         let partial = dir.join("7.partial.emlx");
-        let full = dir.join("7.emlx");
+        let full = dir.join("7.EmLx");
         let content = "24\nMessage-ID: <one@mail>\n\n";
         fs::write(&partial, content).expect("partial");
+        assert_eq!(lookup().as_ref(), Some(&partial));
+        fs::write(&full, "24\nMessage-ID: <two@mail>\n\n").expect("unrelated file");
         assert_eq!(lookup(), Some(partial));
         fs::write(&full, content).expect("sync");
         assert_eq!(lookup(), Some(full));
