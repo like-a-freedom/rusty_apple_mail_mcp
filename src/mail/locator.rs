@@ -301,20 +301,27 @@ impl<'a> Lookup<'a> {
     }
 }
 
-pub(super) fn is_local_file_tree(root: &Path, path: &Path) -> bool {
+fn is_local_file_tree(root: &Path, path: &Path) -> bool {
+    // A speculative locator candidate may legitimately be missing.
+    check_local_file_tree(root, path).unwrap_or(false)
+}
+
+/// Distinguish rejected paths from incomplete metadata checks during enumeration.
+pub(super) fn check_local_file_tree(root: &Path, path: &Path) -> std::io::Result<bool> {
     let Ok(relative) = path.strip_prefix(root) else {
-        return false;
+        return Ok(false);
     };
-    let mut current = root.to_path_buf();
-    relative.components().all(|part| {
+    let mut current = root.to_owned();
+    for part in relative.components() {
         if !matches!(part, std::path::Component::Normal(_)) {
-            return false;
+            return Ok(false);
         }
         current.push(part);
-        current
-            .symlink_metadata()
-            .is_ok_and(|meta| !meta.is_symlink())
-    })
+        if current.symlink_metadata()?.is_symlink() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn candidate_mailbox_directories(base_path: &Path, mailbox_url: &str) -> Vec<PathBuf> {

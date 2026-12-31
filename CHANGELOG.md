@@ -2,6 +2,20 @@
 
 All notable changes to this project are documented in this file.
 
+## Unreleased
+
+### Security
+
+- Check account and mailbox provenance on every local message and preview lookup, including cached paths. Withhold conflicting or ambiguous external attachments.
+- Treat malformed configuration, unknown YAML keys and explicit empty account selectors as startup errors. Canonical account IDs are case-sensitive.
+
+### Changed
+
+- MCP clients should check `isError` for invalid tool arguments and missing requested resources. Malformed requests, unknown tools and server failures remain JSON-RPC errors. Stdio accepts up to eight concurrent tool calls and 64 starts per second.
+- Preserve HTML-only body provenance and detect changed content on continuation. Report extraction limitations independently of delivery. PowerPoint text follows presentation order within a 32 MiB XML budget.
+- Use the shared search implementation from CLI and MCP. Counted SQLite searches use a single read snapshot. Canonical filters work with incomplete account metadata.
+- Replace chrono and serde_yaml with time and serde-saphyr. Refresh the Rust lockfile and CI actions.
+
 ## [1.16.0] - 2026-12-06
 
 ### Security

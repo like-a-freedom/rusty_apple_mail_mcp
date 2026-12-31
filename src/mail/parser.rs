@@ -277,13 +277,13 @@ fn external_files(emlx_path: &Path) -> std::io::Result<HashMap<String, Option<Pa
     let Some(root) = dir.parent().and_then(Path::parent) else {
         return Ok(files);
     };
-    if !dir.try_exists()? || !crate::mail::locator::is_local_file_tree(root, &dir) {
+    if !dir.try_exists()? || !crate::mail::locator::check_local_file_tree(root, &dir)? {
         return Ok(files);
     }
     for entry in WalkDir::new(&dir).max_depth(4) {
         let entry = entry.map_err(std::io::Error::from)?;
         if entry.file_type().is_file()
-            && crate::mail::locator::is_local_file_tree(root, entry.path())
+            && crate::mail::locator::check_local_file_tree(root, entry.path())?
             && let Some(name) = entry.file_name().to_str()
         {
             files
@@ -671,6 +671,14 @@ Hello, World!
                 Some(b"b.txt".as_slice())
             );
         }
+    }
+
+    #[test]
+    fn disappearing_candidate_cannot_be_treated_as_a_successful_uniqueness_check() {
+        let home = TempDir::new().unwrap();
+        let path = home.path().join("notes.txt");
+        let err = crate::mail::locator::check_local_file_tree(home.path(), &path).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
     }
 
     #[test]
