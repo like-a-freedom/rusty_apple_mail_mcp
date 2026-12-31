@@ -141,28 +141,25 @@ pub fn get_message_with_conn(
     params: GetMessageParams,
 ) -> Result<GetMessageResponse, MailMcpError> {
     let id = crate::mail::message_lookup::parse_message_id(&params.message_id)?;
-    let Some(row) = load_accessible_message(config, repo, id)? else {
+    let read = if params.include_recipients {
+        repo.message_with_recipients(id, |row| {
+            crate::mail::message_lookup::is_accessible(config, row)
+        })?
+    } else {
+        load_accessible_message(config, repo, id)?.map(|row| crate::db::MessageRead {
+            row,
+            recipients: Vec::new(),
+        })
+    };
+    let Some(read) = read else {
         return Err(MailMcpError::MessageNotFound {
             id: params.message_id,
         });
     };
     let path = (params.include_body || params.include_attachments_summary)
-        .then(|| locate_message_file(locator, config, &row))
+        .then(|| locate_message_file(locator, config, &read.row))
         .transpose()?;
-    let recipients = params
-        .include_recipients
-        .then(|| repo.recipients_for(&row))
-        .transpose()?;
-    let mut result = metadata(repo, row)?;
-    if let Some(recipients) = recipients {
-        for (addr, kind) in recipients {
-            match kind {
-                0 => result.to.push(addr),
-                1 => result.cc.push(addr),
-                _ => {}
-            }
-        }
-    }
+    let result = metadata(repo, read)?;
     match path {
         None => Ok(without_body(result)),
         Some(None) => Ok(GetMessageResponse::partial(
@@ -175,8 +172,17 @@ pub fn get_message_with_conn(
 
 fn metadata(
     repo: &dyn MailRepository,
-    row: crate::db::MessageRow,
+    read: crate::db::MessageRead,
 ) -> Result<GetMessageResult, MailMcpError> {
+    let crate::db::MessageRead { row, recipients } = read;
+    let (mut to, mut cc) = (Vec::new(), Vec::new());
+    for (addr, kind) in recipients {
+        match kind {
+            0 => to.push(addr),
+            1 => cc.push(addr),
+            _ => {}
+        }
+    }
     let epoch = repo.detect_epoch_offset()?;
     let date = |ts| crate::domain::timestamp_to_iso(ts, epoch);
     Ok(GetMessageResult {
@@ -184,8 +190,8 @@ fn metadata(
         message_id_header: row.message_id_header.or(row.message_id),
         subject: row.subject.unwrap_or_default(),
         from: row.sender.unwrap_or_default(),
-        to: Vec::new(),
-        cc: Vec::new(),
+        to,
+        cc,
         date_sent: row.date_sent.map(date),
         date_received: row.date_received.map(date),
         body: None,

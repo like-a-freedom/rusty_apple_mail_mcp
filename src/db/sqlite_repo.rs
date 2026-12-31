@@ -199,9 +199,18 @@ pub(crate) struct SearchRead {
     pub metadata: HashMap<i64, MessageMetadata>,
 }
 
-// Keep the existing public repository contract for external backends. Only
-// the SQLite adapter owns a connection on which we can group reads atomically.
+pub(crate) struct MessageRead {
+    pub row: MessageRow,
+    pub recipients: Vec<(String, i32)>,
+}
+
 impl dyn MailRepository + '_ {
+    // External backends retain their public read contract. The SQLite adapter
+    // owns the connection needed to group related reads in a single snapshot.
+    fn sqlite_adapter(&self) -> Option<&SqliteMailRepository> {
+        MailRepository::as_any(self).downcast_ref()
+    }
+
     pub(crate) fn read_search(
         &self,
         params: SearchParams,
@@ -209,8 +218,7 @@ impl dyn MailRepository + '_ {
         total: bool,
     ) -> Result<SearchRead, MailMcpError> {
         let visible = params.limit.saturating_sub(1) as usize;
-        let Some(sqlite) = MailRepository::as_any(self).downcast_ref::<SqliteMailRepository>()
-        else {
+        let Some(sqlite) = self.sqlite_adapter() else {
             let page = self.search_messages_page(params, subject, total)?;
             return SearchRead::hydrate(page, visible, |ids| self.get_message_metadata(ids));
         };
@@ -231,30 +239,28 @@ impl dyn MailRepository + '_ {
         Ok(result)
     }
 
-    pub(crate) fn recipients_for(
+    pub(crate) fn message_with_recipients(
         &self,
-        row: &MessageRow,
-    ) -> Result<Vec<(String, i32)>, MailMcpError> {
-        let Some(sqlite) = MailRepository::as_any(self).downcast_ref::<SqliteMailRepository>()
-        else {
-            return self.get_recipients(row.rowid);
+        id: i64,
+        allowed: impl FnOnce(&MessageRow) -> bool,
+    ) -> Result<Option<MessageRead>, MailMcpError> {
+        let Some(sqlite) = self.sqlite_adapter() else {
+            let Some(row) = self.get_message(id)?.filter(allowed) else {
+                return Ok(None);
+            };
+            return Ok(Some(MessageRead {
+                row,
+                recipients: self.get_recipients(id)?,
+            }));
         };
         let mut conn = sqlite.lock_connection()?;
         let tx = conn.transaction()?;
-        let current = get_message_by_id(&tx, row.rowid)?;
-        if !current.is_some_and(|now| {
-            now.mailbox_url == row.mailbox_url
-                && now.message_id == row.message_id
-                && now.message_id_header == row.message_id_header
-                && now.global_message_id == row.global_message_id
-        }) {
-            return Err(MailMcpError::MessageNotFound {
-                id: row.rowid.to_string(),
-            });
-        }
-        let recipients = get_recipients(&tx, row.rowid)?;
+        let Some(row) = get_message_by_id(&tx, id)?.filter(allowed) else {
+            return Ok(None);
+        };
+        let recipients = get_recipients(&tx, id)?;
         tx.commit()?;
-        Ok(recipients)
+        Ok(Some(MessageRead { row, recipients }))
     }
 }
 
@@ -391,7 +397,13 @@ mod tests {
                 .read_search(params.clone(), None, total)
                 .expect("search");
             assert_eq!(result.metadata[&7].summary.as_deref(), Some("allowed"));
-            assert!(reader.recipients_for(&result.page.rows[0]).is_err());
+            assert!(
+                reader
+                    .message_with_recipients(7, |row| row.mailbox_url
+                        == result.page.rows[0].mailbox_url)
+                    .expect("scoped lookup")
+                    .is_none()
+            );
             assert!(
                 reader
                     .read_search(params, None, total)
@@ -401,6 +413,41 @@ mod tests {
                     .is_empty()
             );
         }
+    }
+
+    #[test]
+    fn draft_subject_and_recipients_share_one_snapshot_without_message_ids() {
+        let (home, repo) = make_test_repo();
+        let writer = Connection::open(home.path().join("test.db")).expect("writer");
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode=WAL;
+            INSERT INTO subjects VALUES(1,'before'),(2,'after');
+            INSERT INTO addresses VALUES(1,'before@mail'),(2,'after@mail');
+            INSERT INTO messages(ROWID,subject) VALUES(7,1);
+            INSERT INTO recipients VALUES(7,1,0);",
+            )
+            .expect("seed draft");
+        let reader: &dyn MailRepository = &repo;
+        let draft = reader
+            .message_with_recipients(7, |_| {
+                writer
+                    .execute_batch(
+                        "UPDATE messages SET subject=2; UPDATE recipients SET address=2;",
+                    )
+                    .expect("edit draft");
+                true
+            })
+            .expect("read")
+            .expect("found");
+        assert_eq!(draft.row.subject.as_deref(), Some("before"));
+        assert_eq!(draft.recipients[0].0, "before@mail");
+        let next = reader
+            .message_with_recipients(7, |_| true)
+            .expect("read")
+            .expect("found");
+        assert_eq!(next.row.subject.as_deref(), Some("after"));
+        assert_eq!(next.recipients[0].0, "after@mail");
     }
 
     #[test]

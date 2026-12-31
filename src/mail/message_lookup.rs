@@ -29,23 +29,17 @@ pub(crate) fn load_accessible_message(
     repo: &dyn MailRepository,
     message_id: i64,
 ) -> Result<Option<MessageRow>, MailMcpError> {
-    let Some(row) = repo.get_message(message_id)? else {
-        return Ok(None);
-    };
+    Ok(repo
+        .get_message(message_id)?
+        .filter(|row| is_accessible(config, row)))
+}
 
-    // Fail closed: with an allowlist active, a message without a mailbox URL
-    // cannot be attributed to an allowed account and must stay invisible.
-    let in_scope = row
-        .mailbox_url
-        .as_deref()
-        .map(|mailbox_url| config.is_mailbox_allowed(mailbox_url))
-        .unwrap_or_else(|| config.allowed_account_ids().is_none());
-
-    if !in_scope {
-        return Ok(None);
-    }
-
-    Ok(Some(row))
+pub(crate) fn is_accessible(config: &MailConfig, row: &MessageRow) -> bool {
+    // A row without a mailbox cannot be attributed to an allowed account.
+    row.mailbox_url.as_deref().map_or_else(
+        || config.allowed_account_ids().is_none(),
+        |url| config.is_mailbox_allowed(url),
+    )
 }
 
 /// Resolve the on-disk `.emlx` path for a message row using all known hints.

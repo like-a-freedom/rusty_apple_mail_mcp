@@ -20,4 +20,5 @@ pub use messages::{
 #[cfg(test)]
 pub use repository::FakeMailRepository;
 pub use repository::{MailRepository, MessageMetadata, MessagePage, SearchParams};
+pub(crate) use sqlite_repo::MessageRead;
 pub use sqlite_repo::SqliteMailRepository;
