@@ -272,4 +272,24 @@ mod tests {
 
         assert!(result.is_some());
     }
+
+    #[test]
+    fn synced_duplicate_invalidates_unconfirmed_cached_header_for_preview_and_full_read() {
+        use crate::mail::locator::LookupMode;
+        let home = TempDir::new().expect("home");
+        let config = make_test_config(&home, None);
+        let repo = repo_with_message(Some("imap://a/INBOX".into()));
+        let row = repo.get_message(1).expect("row").expect("present");
+        let dir = home.path().join("V10/a/INBOX.mbox/Messages");
+        fs::create_dir_all(&dir).expect("mailbox");
+        let text = "24\nMessage-ID: <msg1@mail>\n\n";
+        fs::write(dir.join("7.emlx"), text).expect("initial");
+        let registry = crate::mail::CacheRegistry::new();
+        let locator = EmlxLocator::new(&registry);
+        let lookup = |mode| locator.locate_row(&config, &row, mode).expect("lookup");
+        assert!(lookup(LookupMode::Full).is_some());
+        fs::write(dir.join("8.emlx"), text).expect("sync");
+        assert!(lookup(LookupMode::Quick).is_none());
+        assert!(lookup(LookupMode::Full).is_none());
+    }
 }

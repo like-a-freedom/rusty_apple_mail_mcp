@@ -119,7 +119,7 @@ impl<'a> EmlxLocator<'a> {
             numeric_hints,
             message_id_header,
         );
-        self.locate(request, LookupMode::Quick, AccountLayout::Legacy)
+        self.locate(request, LookupMode::CachedHints, AccountLayout::Legacy)
             .ok()
             .flatten()
             .map(|message| message.file.path)
@@ -190,21 +190,23 @@ impl<'a> EmlxLocator<'a> {
         request: &Lookup<'_>,
         mode: LookupMode,
     ) -> std::io::Result<Option<LocatedMessage>> {
+        // A newly downloaded exact row wins over a cached header-only match.
+        let numbered = request.ids.iter().flat_map(|id| {
+            find_candidate_in_mailbox_dir(dir, id)
+                .into_iter()
+                .chain(self.registry.lookup_mailbox_by_stem(dir, id))
+        });
+        let cached_path = self.registry.get_valid_path(&request.key).filter(|path| {
+            super::parser::emlx_message_storage_id(path)
+                .is_some_and(|stem| request.ids.iter().any(|id| id == stem))
+        });
+        // The public hints-only helper can return a cached path. Production previews
+        // require a numeric match because they cannot recheck mailbox-wide uniqueness.
         let cached_header = request
             .header
+            .filter(|_| matches!(mode, LookupMode::CachedHints))
             .and_then(|id| self.lookup_mailbox_header_cached(dir, id));
-        let cached_path = self.registry.get_valid_path(&request.key);
-        let direct = request
-            .ids
-            .iter()
-            .filter_map(|id| find_candidate_in_mailbox_dir(dir, id));
-        let indexed = self.registry.lookup_mailbox_by_stem(dir, &request.ids[0]);
-        for path in cached_header
-            .into_iter()
-            .chain(cached_path)
-            .chain(direct)
-            .chain(indexed)
-        {
+        for path in numbered.chain(cached_path).chain(cached_header) {
             if let Some(full) = complete_sibling(dir, &path)?
                 && let Some(found) = request.candidate(dir, &full)?
             {
@@ -214,7 +216,7 @@ impl<'a> EmlxLocator<'a> {
                 return Ok(Some(found));
             }
         }
-        if matches!(mode, LookupMode::Quick) {
+        if !matches!(mode, LookupMode::Full) {
             return Ok(None);
         }
         self.scan_mailbox(dir, request)
@@ -226,25 +228,7 @@ impl<'a> EmlxLocator<'a> {
         request: &Lookup<'_>,
     ) -> std::io::Result<Option<LocatedMessage>> {
         let mut index = build_mailbox_index(dir)?;
-        let stem = &request.ids[0];
-        let result = if let Some(header) = request.header {
-            let status = ensure_mailbox_headers(&mut index);
-            if let Some(path) = index.by_header.get(&header_key(header)) {
-                request.candidate(dir, path)?
-            } else {
-                status?;
-                match index.by_stem.get(stem) {
-                    Some(path) if index.headers_loaded && is_mailbox_message(dir, path) => {
-                        LocatedMessage::inspect(&request.key.mail_root, path, Identity::Headerless)?
-                    }
-                    _ => None,
-                }
-            }
-        } else if let Some(path) = index.by_stem.get(stem) {
-            request.candidate(dir, path)?
-        } else {
-            None
-        };
+        let result = request.select_indexed(dir, &mut index)?;
         self.registry.insert_mailbox_index(dir.to_owned(), index);
         Ok(result)
     }
@@ -261,6 +245,7 @@ impl<'a> EmlxLocator<'a> {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum LookupMode {
     Quick,
+    CachedHints,
     Full,
 }
 
@@ -347,6 +332,37 @@ impl<'a> Lookup<'a> {
             url,
             ids,
             header,
+        }
+    }
+
+    fn select_indexed(
+        &self,
+        dir: &Path,
+        index: &mut MailboxIndex,
+    ) -> std::io::Result<Option<LocatedMessage>> {
+        for id in &self.ids {
+            if let Some(path) = index.by_stem.get(id)
+                && let Some(found) = self.candidate(dir, path)?
+            {
+                return Ok(Some(found));
+            }
+        }
+        let Some(header) = self.header else {
+            return Ok(None);
+        };
+        let key = header_key(header);
+        let ambiguous = ensure_mailbox_headers(index, &key)?;
+        if ambiguous {
+            return Ok(None);
+        }
+        if let Some(path) = index.by_header.get(&key) {
+            return self.candidate(dir, path);
+        }
+        match index.by_stem.get(&self.ids[0]) {
+            Some(path) if index.headers_loaded && is_mailbox_message(dir, path) => {
+                LocatedMessage::inspect(&self.key.mail_root, path, Identity::Headerless)
+            }
+            _ => Ok(None),
         }
     }
 
@@ -486,10 +502,10 @@ fn find_candidate_in_mailbox_dir(mailbox_dir: &Path, id: &str) -> Option<PathBuf
     let names = file_name_candidates(id);
     let probe = |dir: &Path| {
         let messages = dir.join("Messages");
-        names
-            .iter()
-            .map(|name| messages.join(name))
-            .find(|path| path.is_file())
+        names.iter().map(|name| messages.join(name)).find(|path| {
+            path.symlink_metadata()
+                .is_ok_and(|meta| is_single_file(&meta))
+        })
     };
     probe(mailbox_dir).or_else(|| {
         storage_children(mailbox_dir).find_map(|child| {
@@ -568,6 +584,7 @@ fn build_mailbox_index(mailbox_dir: &Path) -> std::io::Result<MailboxIndex> {
             .path()
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("emlx"))
+            && is_single_file(&entry.path().symlink_metadata()?)
         {
             index.header_candidates.push(entry.into_path());
         }
@@ -593,16 +610,23 @@ fn is_partial(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("partial"))
 }
 
-fn ensure_mailbox_headers(index: &mut MailboxIndex) -> std::io::Result<()> {
+fn ensure_mailbox_headers(index: &mut MailboxIndex, wanted: &str) -> std::io::Result<bool> {
+    let mut duplicates = std::collections::HashSet::new();
     let mut failure = None;
     index.headers_loaded = true;
     for path in &index.header_candidates {
         match extract_message_id_header_uncached(path) {
             Ok(Some(header)) => {
-                index
-                    .by_header
-                    .entry(header_key(&header))
-                    .or_insert_with(|| path.to_owned());
+                use std::collections::hash_map::Entry;
+                match index.by_header.entry(header_key(&header)) {
+                    Entry::Vacant(slot) => {
+                        slot.insert(path.to_owned());
+                    }
+                    Entry::Occupied(slot) if !same_storage_file(slot.get(), path) => {
+                        duplicates.insert(slot.key().to_owned());
+                    }
+                    Entry::Occupied(_) => {}
+                }
             }
             Ok(None) => {}
             Err(error) => {
@@ -620,7 +644,22 @@ fn ensure_mailbox_headers(index: &mut MailboxIndex) -> std::io::Result<()> {
             }
         }
     }
-    failure.map_or(Ok(()), Err)
+    index.by_header.retain(|key, _| !duplicates.contains(key));
+    if let Some(error) = failure
+        && !index.by_header.contains_key(wanted)
+    {
+        return Err(error);
+    }
+    Ok(duplicates.contains(wanted))
+}
+
+// A partial download and its complete sibling share one storage location.
+fn same_storage_file(a: &Path, b: &Path) -> bool {
+    a == b
+        || (a.parent() == b.parent()
+            && is_partial(a) != is_partial(b)
+            && super::parser::emlx_message_storage_id(a)
+                == super::parser::emlx_message_storage_id(b))
 }
 
 // A headerless message is usable by row ID only after reading the entire header block.
@@ -1654,5 +1693,122 @@ mod tests {
             ),
             Some(full)
         );
+    }
+
+    #[test]
+    fn exact_row_match_beats_a_cached_copy_with_the_same_message_id() {
+        let home = TempDir::new().expect("home");
+        let dir = home.path().join("V10/a/INBOX.mbox/Messages");
+        fs::create_dir_all(&dir).expect("mailbox");
+        let registry = test_registry();
+        let locator = EmlxLocator::new(&registry);
+        let lookup = |row| {
+            locator.locate_emlx_with_hints(
+                home.path(),
+                "V10",
+                "imap://a/INBOX",
+                row,
+                &[],
+                Some("shared@mail"),
+            )
+        };
+        let first = dir.join("7.emlx");
+        let second = dir.join("8.emlx");
+        fs::write(&first, "31\nMessage-ID: <shared@mail>\n\nleft").expect("first");
+        assert_eq!(lookup(8).as_ref(), Some(&first));
+        fs::write(&second, "32\nMessage-ID: <shared@mail>\n\nright").expect("second");
+        assert_eq!(lookup(8).as_ref(), Some(&second));
+        assert_eq!(lookup(7).as_ref(), Some(&first));
+        assert_eq!(
+            locator.locate_emlx_quick_with_hints(
+                home.path(),
+                "V10",
+                "imap://a/INBOX",
+                8,
+                &[],
+                Some("shared@mail")
+            ),
+            Some(second)
+        );
+    }
+
+    #[test]
+    fn ambiguous_header_without_a_matching_stem_never_selects_an_arbitrary_copy() {
+        let home = TempDir::new().expect("home");
+        let root = home.path().join("V10/a/INBOX.mbox");
+        for id in ["7", "8"] {
+            let dir = root.join(id).join("Messages");
+            fs::create_dir_all(&dir).expect("mailbox");
+            fs::write(
+                dir.join(format!("{id}.emlx")),
+                "28\nMessage-ID: <shared@mail>\n\nA",
+            )
+            .expect("duplicate");
+        }
+        let registry = test_registry();
+        let locator = EmlxLocator::new(&registry);
+        let url = "imap://a/INBOX";
+        let id = Some("shared@mail");
+        assert!(
+            locator
+                .locate_emlx_with_hints(home.path(), "V10", url, 1, &[], id)
+                .is_none()
+        );
+        assert!(
+            locator
+                .locate_emlx_quick_with_hints(home.path(), "V10", url, 1, &[], id)
+                .is_none()
+        );
+        assert_eq!(
+            locator.locate_emlx_with_hints(home.path(), "V10", url, 7, &[], id),
+            Some(root.join("7/Messages/7.emlx"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unrelated_alias_does_not_invalidate_headerless_lookup() {
+        let home = TempDir::new().expect("home");
+        let dir = home.path().join("V10/a/INBOX.mbox/Messages");
+        fs::create_dir_all(&dir).expect("mailbox");
+        let path = dir.join("1.emlx");
+        fs::write(&path, "1\n\n").expect("headerless");
+        let other = home.path().join("outside");
+        fs::write(&other, "1\n\n").expect("other");
+        fs::hard_link(other, dir.join("2.emlx")).expect("alias");
+        let registry = test_registry();
+        let locator = EmlxLocator::new(&registry);
+        let found = locator.locate_emlx_with_hints(
+            home.path(),
+            "V10",
+            "imap://a/INBOX",
+            1,
+            &[],
+            Some("msg@mail"),
+        );
+        assert_eq!(found, Some(path));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_full_copy_cannot_hide_a_local_partial_message() {
+        let home = TempDir::new().expect("home");
+        let dir = home.path().join("V10/a/INBOX.mbox/Messages");
+        fs::create_dir_all(&dir).expect("mailbox");
+        let local = dir.join("1.partial.emlx");
+        fs::write(&local, "1\n\n").expect("partial");
+        let other = home.path().join("outside");
+        fs::write(&other, "1\n\n").expect("other");
+        fs::hard_link(other, dir.join("1.emlx")).expect("alias");
+        let registry = test_registry();
+        let locator = EmlxLocator::new(&registry);
+        let url = "imap://a/INBOX";
+        assert_eq!(
+            locator
+                .locate_emlx_quick(home.path(), "V10", url, 1)
+                .as_ref(),
+            Some(&local)
+        );
+        assert_eq!(locator.locate_emlx(home.path(), "V10", url, 1), Some(local));
     }
 }
