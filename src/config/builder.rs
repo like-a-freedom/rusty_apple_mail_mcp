@@ -36,13 +36,21 @@ fn account_selectors(
     }
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+enum AccountLookup {
+    #[default]
+    Disabled,
+    ScopeOnly,
+    Discovery,
+}
+
 /// Builder for MailConfig with automatic env var and default resolution.
 #[derive(Debug, Default)]
 pub struct MailConfigBuilder {
     mail_directory: Option<PathBuf>,
     mail_version: Option<String>,
     allowed_accounts: Option<Vec<String>>,
-    load_metadata: bool,
+    lookup: AccountLookup,
 }
 
 impl MailConfigBuilder {
@@ -66,7 +74,7 @@ impl MailConfigBuilder {
     }
 
     pub fn load_account_metadata(mut self) -> Self {
-        self.load_metadata = true;
+        self.lookup = AccountLookup::Discovery;
         self
     }
 
@@ -97,11 +105,12 @@ impl MailConfigBuilder {
             .ok()
             .or(yaml.log_level);
 
-        let account_metadata = if self.load_metadata && !account_selectors.is_empty() {
-            load_account_metadata_for_selectors(&account_selectors)?
-        } else {
-            HashMap::new()
-        };
+        let account_metadata =
+            if !account_selectors.is_empty() && self.lookup != AccountLookup::Disabled {
+                load_account_metadata_for_selectors(&account_selectors)?
+            } else {
+                HashMap::new()
+            };
 
         let allowed_account_ids = if account_selectors.is_empty() {
             None
@@ -112,13 +121,18 @@ impl MailConfigBuilder {
             )?)
         };
 
-        MailConfig::new(
+        let config = MailConfig::new(
             mail_directory,
             mail_version,
             allowed_account_ids,
             account_metadata,
             log_level,
-        )
+        )?;
+        if self.lookup == AccountLookup::Discovery {
+            Ok(config.with_account_details())
+        } else {
+            Ok(config)
+        }
     }
 
     /// Build from CLI overrides.
@@ -134,6 +148,7 @@ impl MailConfigBuilder {
             let selectors = parse_account_selectors(Some(&accounts))?;
             builder = builder.allowed_accounts(selectors);
         }
-        builder.load_account_metadata().build()
+        builder.lookup = AccountLookup::ScopeOnly;
+        builder.build()
     }
 }

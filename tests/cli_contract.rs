@@ -2019,3 +2019,64 @@ fn continuation_cannot_silently_discard_body_parameters() {
         "usage_error",
     );
 }
+
+fn accounts_cli(home: &std::path::Path, args: &[&str]) -> std::process::Output {
+    cli()
+        .env_clear()
+        .env("HOME", home)
+        .arg("--mail-directory")
+        .arg(home)
+        .args(args)
+        .output()
+        .expect("run CLI on fixture")
+}
+
+#[test]
+fn unscoped_discovery_and_filters_share_account_names_and_addresses() {
+    let (home, _, _) = seed_mail();
+    seed_accounts_db(home.path());
+    let run = |args: &[&str]| -> serde_json::Value {
+        let output = accounts_cli(home.path(), args);
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice(&output.stdout).expect("result")
+    };
+    let list = run(&["list-accounts"]);
+    let personal = list["accounts"]
+        .as_array()
+        .expect("accounts")
+        .iter()
+        .find(|a| a["account_id"] == "imap://account-a")
+        .expect("personal");
+    assert_eq!(personal["account_name"], "Personal Gmail");
+    assert_eq!(personal["email"], "personal@example.com");
+    for account in ["Personal Gmail", "personal@example.com", "imap://account-a"] {
+        let results = run(&["search", "--account", account]);
+        assert_eq!(results["messages"][0]["id"], "1");
+    }
+}
+
+#[test]
+fn unreadable_accounts_metadata_does_not_weaken_scope_or_break_canonical_filters() {
+    let (home, _, _) = seed_mail();
+    seed_accounts_db(home.path());
+    std::fs::write(
+        home.path().join("Library/Accounts/Accounts4.sqlite"),
+        b"invalid",
+    )
+    .expect("corrupt fixture");
+    for args in [
+        vec!["list-accounts"],
+        vec!["search", "--account", "imap://account-a"],
+    ] {
+        let output = accounts_cli(home.path(), &args);
+        assert!(output.status.success(), "{output:?}");
+    }
+    for args in [
+        vec!["--scope-account", "Personal Gmail", "list-accounts"],
+        vec!["search", "--account", "Personal Gmail"],
+    ] {
+        let output = accounts_cli(home.path(), &args);
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+    }
+}

@@ -39,8 +39,9 @@ filters a single call; Scope applies to all of them.
 
 Run `list-accounts` before using an account ID or mailbox name. Add `--include-mailboxes`
 for account and mailbox counts from the same snapshot, including empty mailboxes.
-Use the exact case of the canonical
-`account_id` for `search --account` when names or email addresses are unavailable.
+You can filter by a listed name or email even without startup Scope. If macOS
+account details are unavailable, use the exact case of the canonical `account_id`
+for `search --account`. If Scope fails to load, keep it in place and report the error.
 
 Done when: Scope and Filter stay distinct, and every account or mailbox selector came from
 `list-accounts` output or from the user.

@@ -10,7 +10,6 @@ use crate::cli::Cli;
 use crate::cli::Command;
 use crate::cli::execution;
 use crate::config::{MailConfig, MailConfigBuilder, MailConfigOverrides};
-use crate::error::MailMcpError;
 use crate::server::MailMcpServer;
 
 static TRACING_INIT: Once = Once::new();
@@ -44,6 +43,7 @@ pub async fn run() -> Result<()> {
     let parsed = crate::cli::parse();
     let overrides = config_overrides(&parsed.cli);
     let search_options = parsed.search;
+    let start = || start_config(overrides, used_legacy_scope_account);
 
     match parsed.cli.command {
         // The skills command serves bundled documentation and must work without
@@ -57,7 +57,7 @@ pub async fn run() -> Result<()> {
             )));
         }
         Some(Command::ListAccounts(args)) => {
-            let config = start_config(&overrides, used_legacy_scope_account);
+            let config = start().with_account_details();
             let exit = execution::execute(
                 || crate::cli::commands::list_accounts(&config, args.include_mailboxes),
                 parsed.cli.pretty,
@@ -65,7 +65,15 @@ pub async fn run() -> Result<()> {
             std::process::exit(i32::from(exit));
         }
         Some(Command::Search(args)) => {
-            let config = start_config(&overrides, used_legacy_scope_account);
+            let config = if args
+                .account
+                .as_deref()
+                .is_some_and(|id| !id.contains("://"))
+            {
+                start().with_account_details()
+            } else {
+                start()
+            };
             let exit = execution::execute(
                 || {
                     crate::cli::commands::search_messages_with_options(
@@ -79,7 +87,7 @@ pub async fn run() -> Result<()> {
             std::process::exit(i32::from(exit));
         }
         Some(Command::GetMessage(args)) => {
-            let config = start_config(&overrides, used_legacy_scope_account);
+            let config = start();
             let exit = execution::execute(
                 || crate::cli::commands::get_message(&config, args),
                 parsed.cli.pretty,
@@ -87,7 +95,7 @@ pub async fn run() -> Result<()> {
             std::process::exit(i32::from(exit));
         }
         Some(Command::GetAttachment(args)) => {
-            let config = start_config(&overrides, used_legacy_scope_account);
+            let config = start();
             let exit = execution::execute(
                 || crate::cli::commands::get_attachment(&config, args),
                 parsed.cli.pretty,
@@ -95,7 +103,7 @@ pub async fn run() -> Result<()> {
             std::process::exit(i32::from(exit));
         }
         None => {
-            let config = start_config(&overrides, used_legacy_scope_account);
+            let config = start().with_account_details();
             tracing::info!(
                 "starting server (mail_directory={}, mail_version={})",
                 config.mail_directory.display(),
@@ -120,21 +128,12 @@ fn config_overrides(cli: &Cli) -> MailConfigOverrides {
     }
 }
 
-/// Build the mail configuration from the given overrides.
-fn build_config(overrides: &MailConfigOverrides) -> Result<MailConfig, MailMcpError> {
-    MailConfigBuilder::from_overrides(MailConfigOverrides {
-        mail_directory: overrides.mail_directory.clone(),
-        mail_version: overrides.mail_version.clone(),
-        account: overrides.account.clone(),
-    })
-}
-
 /// Build the configuration, initialise tracing, and warn about legacy flags.
 ///
 /// A configuration failure ends the process with the configuration exit code,
 /// so every command reports it the same way.
-fn start_config(overrides: &MailConfigOverrides, used_legacy_scope_account: bool) -> MailConfig {
-    let config = match build_config(overrides) {
+fn start_config(overrides: MailConfigOverrides, used_legacy_scope_account: bool) -> MailConfig {
+    let config = match MailConfigBuilder::from_overrides(overrides) {
         Ok(config) => config,
         Err(err) => {
             init_tracing(None);
@@ -243,7 +242,8 @@ mod tests {
             "V9",
         ]);
 
-        let config = build_config(&config_overrides(&cli)).expect("config should build");
+        let config =
+            MailConfigBuilder::from_overrides(config_overrides(&cli)).expect("config should build");
         assert_eq!(config.mail_directory, mail_directory);
         assert_eq!(config.mail_version, "V9");
     }
@@ -260,7 +260,8 @@ mod tests {
             "--mail-version",
             "V8",
         ]);
-        let config = build_config(&config_overrides(&cli)).expect("config should build");
+        let config =
+            MailConfigBuilder::from_overrides(config_overrides(&cli)).expect("config should build");
         assert_eq!(config.mail_version, "V8");
     }
 
@@ -276,7 +277,8 @@ mod tests {
             "--mail-version",
             "V10",
         ]);
-        let config = build_config(&config_overrides(&cli)).expect("config should build");
+        let config =
+            MailConfigBuilder::from_overrides(config_overrides(&cli)).expect("config should build");
         assert_eq!(config.mail_directory, mail_directory);
         assert_eq!(config.allowed_account_ids(), None);
     }
@@ -284,8 +286,8 @@ mod tests {
     #[test]
     fn build_config_fails_on_invalid_mail_directory() {
         let cli = Cli::parse_from(["test", "--mail-directory", "/nonexistent"]);
-        let err =
-            build_config(&config_overrides(&cli)).expect_err("should fail on missing directory");
+        let err = MailConfigBuilder::from_overrides(config_overrides(&cli))
+            .expect_err("should fail on missing directory");
         std::assert_matches!(err, MailMcpError::DatabaseNotFound { .. });
     }
 
@@ -301,8 +303,8 @@ mod tests {
             "--mail-version",
             "",
         ]);
-        let err =
-            build_config(&config_overrides(&cli)).expect_err("empty mail version should fail");
+        let err = MailConfigBuilder::from_overrides(config_overrides(&cli))
+            .expect_err("empty mail version should fail");
         std::assert_matches!(err, MailMcpError::Config(_));
     }
 }
