@@ -2330,3 +2330,35 @@ fn unavailable_extraction_has_no_valid_nonzero_offset() {
     assert!(result.stdout.is_empty());
     assert!(String::from_utf8_lossy(&result.stderr).contains("offset 0"));
 }
+
+#[test]
+fn ambiguous_account_records_block_scope_but_preserve_unscoped_id_search() {
+    let (home, directory, version) = seed_mail();
+    seed_accounts_db(home.path());
+    let writer = rusqlite::Connection::open(home.path().join("Library/Accounts/Accounts4.sqlite"))
+        .expect("writer");
+    writer
+        .execute(
+            "INSERT INTO ZACCOUNT VALUES (3,'Other','other@example.com','account-a',1)",
+            [],
+        )
+        .expect("duplicate");
+    let run = |args: &[&str]| {
+        cli()
+            .env_clear()
+            .env("HOME", home.path())
+            .args(["--mail-directory", &directory, "--mail-version", &version])
+            .args(args)
+            .output()
+            .expect("run cli")
+    };
+    let scoped = run(&["--scope-account", "Other", "list-accounts"]);
+    assert_eq!(scoped.status.code(), Some(5));
+    assert!(scoped.stdout.is_empty());
+    assert!(!String::from_utf8_lossy(&scoped.stderr).contains("other@example.com"));
+
+    let page = run(&["search", "--account", "imap://account-a"]);
+    assert!(page.status.success(), "{page:?}");
+    let result: serde_json::Value = serde_json::from_slice(&page.stdout).expect("search page");
+    assert_eq!(result["messages"][0]["id"], "1");
+}

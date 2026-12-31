@@ -3,7 +3,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, Row};
 
 use crate::error::MailMcpError;
 
@@ -30,11 +30,32 @@ pub fn default_accounts_db_path() -> Option<PathBuf> {
     dirs::home_dir().map(|home| home.join("Library/Accounts/Accounts4.sqlite"))
 }
 
+// Read accounts and their properties in one snapshot. Identical values can
+// appear as both TEXT and BLOB. Never choose between conflicting variants.
+const MAIL_ACCOUNTS: &str = "
+    WITH properties AS (
+        SELECT DISTINCT ZOWNER, ZKEY, CAST(ZVALUE AS BLOB) AS value
+        FROM ZACCOUNTPROPERTY
+        WHERE ZVALUE IS NOT NULL
+          AND ZKEY IN ('IdentityEmailAddress', 'EmailAliases', 'ACPropertyFullName')
+    )
+    SELECT t.ZIDENTIFIER, t.ZACCOUNTTYPEDESCRIPTION,
+           a.ZIDENTIFIER, a.ZACCOUNTDESCRIPTION, a.ZUSERNAME,
+           MAX(p.value) FILTER (WHERE p.ZKEY = 'IdentityEmailAddress') AS email,
+           MAX(p.value) FILTER (WHERE p.ZKEY = 'EmailAliases') AS aliases,
+           MAX(p.value) FILTER (WHERE p.ZKEY = 'ACPropertyFullName') AS full_name,
+           COUNT(p.ZKEY) > COUNT(DISTINCT p.ZKEY) AS conflicting
+    FROM ZACCOUNT a
+    LEFT JOIN ZACCOUNTTYPE t ON t.Z_PK = a.ZACCOUNTTYPE
+    LEFT JOIN properties p ON p.ZOWNER = a.Z_PK
+    GROUP BY a.Z_PK
+";
+
 /// Load Mail account metadata from the macOS Accounts database.
 ///
 /// # Errors
 ///
-/// Returns [`MailMcpError::Sqlite`] if the database cannot be opened or queried.
+/// Fails when the database cannot be read or a Mail identity is ambiguous.
 pub fn load_account_metadata(
     accounts_db_path: &Path,
 ) -> Result<HashMap<String, AccountMetadata>, MailMcpError> {
@@ -45,71 +66,57 @@ pub fn load_account_metadata(
 ///
 /// # Errors
 ///
-/// Returns [`MailMcpError::Sqlite`] if the query fails.
+/// Fails on database errors, missing Mail identifiers or conflicting identities.
 pub fn load_account_metadata_with_conn(
     conn: &Connection,
 ) -> Result<HashMap<String, AccountMetadata>, MailMcpError> {
-    let mut stmt = conn.prepare(
-        r"
-        SELECT
-            a.Z_PK,
-            a.ZACCOUNTDESCRIPTION,
-            a.ZUSERNAME,
-            a.ZIDENTIFIER,
-            t.ZIDENTIFIER,
-            t.ZACCOUNTTYPEDESCRIPTION
-        FROM ZACCOUNT a
-        LEFT JOIN ZACCOUNTTYPE t ON t.Z_PK = a.ZACCOUNTTYPE
-        ORDER BY a.Z_PK
-        ",
-    )?;
-
+    let mut stmt = conn.prepare(MAIL_ACCOUNTS)?;
     let mut rows = stmt.query([])?;
     let mut metadata = HashMap::new();
-
     while let Some(row) = rows.next()? {
-        let owner_id: i64 = row.get(0)?;
-        let account_name = normalize_optional(row.get::<_, Option<String>>(1)?);
-        let username = normalize_optional(row.get::<_, Option<String>>(2)?);
-        let source_identifier = normalize_optional(row.get::<_, Option<String>>(3)?)
-            .ok_or_else(|| MailMcpError::Config("Accounts4 row missing ZIDENTIFIER".to_string()))?;
-        let type_identifier = normalize_optional(row.get::<_, Option<String>>(4)?);
-        let type_description = normalize_optional(row.get::<_, Option<String>>(5)?);
-
-        let Some(account_type) =
-            mail_scheme(type_identifier.as_deref(), type_description.as_deref())
-        else {
+        let type_id = normalize_optional(row.get(0)?);
+        let description = normalize_optional(row.get(1)?);
+        let Some(scheme) = mail_scheme(type_id.as_deref(), description.as_deref()) else {
             continue;
         };
-
-        let properties = load_property_values(conn, owner_id)?;
-        let email = properties
-            .get("IdentityEmailAddress")
-            .and_then(|bytes| extract_email(bytes))
-            .or_else(|| {
-                properties
-                    .get("EmailAliases")
-                    .and_then(|bytes| extract_email(bytes))
-            })
-            .or_else(|| username.as_deref().and_then(normalize_email));
-
-        let property_name = properties
-            .get("ACPropertyFullName")
-            .and_then(|bytes| extract_name(bytes));
-
-        let record = AccountMetadata {
-            account_id: format!("{account_type}://{source_identifier}"),
-            account_name: account_name.or(property_name),
-            email,
-            username,
-            source_identifier,
-            account_type: account_type.to_string(),
-        };
-
-        metadata.insert(record.account_id.clone(), record);
+        let record = read_account(row, scheme)?;
+        // Both the public record and the lookup map own the canonical ID.
+        if metadata.insert(record.account_id.clone(), record).is_some() {
+            return Err(MailMcpError::Config(
+                "Duplicate Mail account identifier in Accounts4".into(),
+            ));
+        }
     }
-
     Ok(metadata)
+}
+
+fn read_account(row: &Row<'_>, scheme: &str) -> Result<AccountMetadata, MailMcpError> {
+    let source_identifier = normalize_optional(row.get(2)?)
+        .ok_or_else(|| MailMcpError::Config("Accounts4 row missing ZIDENTIFIER".into()))?;
+    if row.get::<_, bool>("conflicting")? {
+        return Err(MailMcpError::Config(
+            "Conflicting Mail account properties in Accounts4".into(),
+        ));
+    }
+    let username = normalize_optional(row.get(4)?);
+    let primary: Option<Vec<u8>> = row.get("email")?;
+    let aliases: Option<Vec<u8>> = row.get("aliases")?;
+    let full_name: Option<Vec<u8>> = row.get("full_name")?;
+    let email = primary
+        .as_deref()
+        .and_then(extract_email)
+        .or_else(|| aliases.as_deref().and_then(extract_email))
+        .or_else(|| username.as_deref().and_then(normalize_email));
+    let account_name =
+        normalize_optional(row.get(3)?).or_else(|| full_name.as_deref().and_then(extract_name));
+    Ok(AccountMetadata {
+        account_id: format!("{scheme}://{source_identifier}"),
+        account_name,
+        email,
+        username,
+        source_identifier,
+        account_type: scheme.to_string(),
+    })
 }
 
 /// Resolve human-friendly selectors to canonical Mail account identifiers.
@@ -152,32 +159,6 @@ pub(crate) fn resolve_one<'a>(
             "APPLE_MAIL_ACCOUNT selector '{selector}' is ambiguous and matched multiple accounts: {joined}"
         )))
     }
-}
-
-fn load_property_values(
-    conn: &Connection,
-    owner_id: i64,
-) -> Result<HashMap<String, Vec<u8>>, MailMcpError> {
-    let mut stmt = conn.prepare(
-        r"
-        SELECT ZKEY, ZVALUE
-        FROM ZACCOUNTPROPERTY
-        WHERE ZOWNER = ?
-          AND ZKEY IN ('IdentityEmailAddress', 'EmailAliases', 'ACPropertyFullName')
-        ",
-    )?;
-
-    let rows = stmt.query_map(params![owner_id], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
-    })?;
-
-    let mut values = HashMap::new();
-    for row in rows {
-        let (key, value) = row?;
-        values.insert(key, value);
-    }
-
-    Ok(values)
 }
 
 fn mail_scheme(
@@ -486,5 +467,64 @@ mod tests {
         // No match
         assert!(!selector_matches(&account, "unknown"));
         assert!(!selector_matches(&account, "other@example.com"));
+    }
+
+    #[test]
+    fn discovery_skips_unrelated_incomplete_rows_but_rejects_missing_mail_ids() {
+        let conn = make_accounts_db();
+        conn.execute_batch(
+            "INSERT INTO ZACCOUNTTYPE VALUES (4,'com.apple.account.contacts','Contacts');
+            INSERT INTO ZACCOUNT VALUES (31,'Unrelated',NULL,NULL,4);",
+        )
+        .expect("unrelated");
+        assert_eq!(
+            load_account_metadata_with_conn(&conn).expect("mail").len(),
+            3
+        );
+        conn.execute("UPDATE ZACCOUNT SET ZIDENTIFIER=NULL WHERE Z_PK=20", [])
+            .expect("missing ID");
+        assert!(matches!(
+            load_account_metadata_with_conn(&conn),
+            Err(MailMcpError::Config(_))
+        ));
+    }
+
+    #[test]
+    fn discovery_rejects_conflicting_canonical_accounts_and_properties() {
+        for statement in [
+            "INSERT INTO ZACCOUNT VALUES(40,'Other','other@example.com','IMAP-UUID',2)",
+            "INSERT INTO ZACCOUNTPROPERTY VALUES(4,20,'IdentityEmailAddress','other@example.com')",
+        ] {
+            let conn = make_accounts_db();
+            conn.execute(statement, []).expect("conflict");
+            assert!(
+                matches!(
+                    load_account_metadata_with_conn(&conn),
+                    Err(MailMcpError::Config(_))
+                ),
+                "{statement}"
+            );
+        }
+    }
+
+    #[test]
+    fn discovery_accepts_text_and_identical_blobs_and_falls_back_on_null() {
+        let conn = make_accounts_db();
+        conn.execute_batch("UPDATE ZACCOUNTPROPERTY SET ZVALUE='plain@example.com' WHERE ZOWNER=20;
+            INSERT INTO ZACCOUNTPROPERTY VALUES(4,20,'IdentityEmailAddress',CAST('plain@example.com' AS BLOB));").expect("text and blob");
+        let email = || {
+            load_account_metadata_with_conn(&conn)
+                .expect("mail")
+                .remove("imap://IMAP-UUID")
+                .expect("imap")
+                .email
+        };
+        assert_eq!(email().as_deref(), Some("plain@example.com"));
+        conn.execute(
+            "UPDATE ZACCOUNTPROPERTY SET ZVALUE=NULL WHERE ZOWNER=20",
+            [],
+        )
+        .expect("unset");
+        assert_eq!(email().as_deref(), Some("personal@example.com"));
     }
 }

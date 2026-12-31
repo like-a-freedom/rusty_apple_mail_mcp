@@ -44,7 +44,7 @@ attachments whose file identity cannot be limited to one path.
 Run `list-accounts` before using an account ID or mailbox name. Add `--include-mailboxes`
 for account and mailbox counts from the same snapshot, including empty mailboxes.
 You can filter by a listed name or email even without startup Scope. If macOS
-account details are unavailable, use the exact case of the canonical `account_id`
+account details are unavailable or conflicting, use the exact case of the canonical `account_id`
 for `search --account`. If Scope fails to load, keep it in place and report the error.
 
 Done when: Scope and Filter stay distinct, and every account or mailbox selector came from
