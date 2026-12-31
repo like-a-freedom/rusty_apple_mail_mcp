@@ -119,7 +119,11 @@ pub fn get_attachment_content_with_conn(
     locator: &EmlxLocator<'_>,
     params: GetAttachmentParams,
 ) -> Result<GetAttachmentResponse, MailMcpError> {
-    crate::server::content_delivery::validate_limit(params.limit)?;
+    let request = crate::server::content_delivery::WindowRequest::new(
+        params.offset,
+        params.limit,
+        params.source_revision.as_deref(),
+    )?;
     let key = attachment_key(&params)?;
     let (attachment, revision) = read_attachment(config, repo, locator, key)?;
     let result = GetAttachmentResult {
@@ -130,9 +134,7 @@ pub fn get_attachment_content_with_conn(
         extraction_method: attachment.extraction_method,
     };
     let Some(text) = attachment.content else {
-        if let Some(expected) = params.source_revision.as_deref() {
-            crate::server::content_delivery::check_revision(&revision, expected)?;
-        }
+        request.check(&revision)?;
         let reason = result
             .extraction_method
             .as_deref()
@@ -141,18 +143,12 @@ pub fn get_attachment_content_with_conn(
         return Ok(GetAttachmentResponse::partial(result, reason));
     };
     let mime = &attachment.meta.mime_type;
-    let window = crate::server::content_delivery::slice_content(
-        text.as_bytes(),
-        params.offset,
-        params
-            .limit
-            .min(crate::server::content_delivery::MAX_WINDOW_BYTES),
+    let (content, window) = request.deliver(
+        &text,
         &revision,
-        params.source_revision.as_deref().unwrap_or(&revision),
-        &format!("extracted_{mime}"),
-        extraction_limitations(mime),
+        (&format!("extracted_{mime}"), extraction_limitations(mime)),
     )?;
-    Ok(deliver(result, &text, window))
+    Ok(deliver(result, content, window))
 }
 
 fn attachment_key(params: &GetAttachmentParams) -> Result<(i64, usize), MailMcpError> {
@@ -177,10 +173,10 @@ fn attachment_key(params: &GetAttachmentParams) -> Result<(i64, usize), MailMcpE
 
 fn deliver(
     mut result: GetAttachmentResult,
-    text: &str,
+    content: String,
     window: crate::server::content_delivery::ContentWindow,
 ) -> GetAttachmentResponse {
-    result.content = Some(text[window.offset..window.offset + window.bytes_returned].to_owned());
+    result.content = Some(content);
     let limitation = window.extraction_limitations.as_deref().unwrap_or_default();
     let guidance = match window.next_offset {
         Some(offset) => format!(

@@ -94,27 +94,43 @@ fn read_file_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, MailMcpErro
             MailMcpError::Io(error)
         }
     })?;
-    read_bounded(file, max_bytes)
+    read_bounded(file, max_bytes)?.ok_or_else(|| too_large(max_bytes))
 }
 
-fn read_bounded(file: fs::File, max_bytes: u64) -> Result<Vec<u8>, MailMcpError> {
+fn too_large(max_bytes: u64) -> MailMcpError {
+    MailMcpError::Validation(format!(
+        "File is too large to read into memory (limit {max_bytes} bytes)."
+    ))
+}
+
+// None represents a size limit, including growth after the initial stat.
+fn read_bounded(file: fs::File, max_bytes: u64) -> std::io::Result<Option<Vec<u8>>> {
     use std::io::Read;
-    let too_large = || {
-        MailMcpError::Validation(format!(
-            "File is too large to read into memory (limit {max_bytes} bytes)."
-        ))
-    };
     let len = file.metadata()?.len();
     if len > max_bytes {
-        return Err(too_large());
+        return Ok(None);
     }
     let mut bytes = Vec::with_capacity(len as usize);
     file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > max_bytes {
-        return Err(too_large());
+    Ok((bytes.len() as u64 <= max_bytes).then_some(bytes))
+}
+
+#[derive(Debug)]
+pub(crate) struct MessageParts {
+    pub body_text: Option<String>,
+    pub body_html: Option<String>,
+    pub attachments: Result<Vec<RawAttachment>, MailMcpError>,
+}
+
+impl MessageParts {
+    fn into_email(self) -> Result<ParsedEmail, MailMcpError> {
+        Ok(ParsedEmail {
+            body_text: self.body_text,
+            body_html: self.body_html,
+            attachments: self.attachments?,
+        })
     }
-    Ok(bytes)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -129,6 +145,16 @@ pub(crate) fn read_revision(
     located: &super::locator::LocatedMessage,
     payloads: Payloads,
 ) -> Result<(ParsedEmail, String), MailMcpError> {
+    let (parts, revision) =
+        read_parts(located, payloads)?.ok_or_else(|| too_large(MAX_EMLX_BYTES))?;
+    Ok((parts.into_email()?, revision))
+}
+
+/// Return independently readable MIME parts, or None for an oversized EMLX.
+pub(crate) fn read_parts(
+    located: &super::locator::LocatedMessage,
+    payloads: Payloads,
+) -> Result<Option<(MessageParts, String)>, MailMcpError> {
     use super::revision::file_source_revision;
     let path = located.path();
     let changed =
@@ -140,7 +166,9 @@ pub(crate) fn read_revision(
     let metadata = file.metadata()?;
     located.unchanged(&metadata)?.ok_or_else(changed)?;
     let source = file_source_revision(&metadata, "v2")?;
-    let bytes = read_bounded(file, MAX_EMLX_BYTES)?;
+    let Some(bytes) = read_bounded(file, MAX_EMLX_BYTES)? else {
+        return Ok(None);
+    };
     let message = emlx_content(&bytes, path)?;
     if !located
         .matches(message)
@@ -156,7 +184,7 @@ pub(crate) fn read_revision(
     located
         .unchanged(&path.symlink_metadata()?)?
         .ok_or_else(changed)?;
-    Ok((parsed, source))
+    Ok(Some((parsed, source)))
 }
 
 fn message_bytes(file: &[u8]) -> Option<&[u8]> {
@@ -177,14 +205,14 @@ fn emlx_content<'a>(file: &'a [u8], path: &Path) -> Result<&'a [u8], MailMcpErro
 
 fn parse_emlx_internal(path: &Path, payloads: Payloads) -> Result<ParsedEmail, MailMcpError> {
     let bytes = read_file_bounded(path, MAX_EMLX_BYTES)?;
-    parse_message(emlx_content(&bytes, path)?, path, payloads)
+    parse_message(emlx_content(&bytes, path)?, path, payloads)?.into_email()
 }
 
 fn parse_message(
     bytes: &[u8],
     path: &Path,
     payloads: Payloads,
-) -> Result<ParsedEmail, MailMcpError> {
+) -> Result<MessageParts, MailMcpError> {
     let message =
         MessageParser::default()
             .parse(bytes)
@@ -201,11 +229,11 @@ fn parse_message(
     let body_html = message.body_html(0).map(|s| s.to_string());
 
     let attachments = if matches!(payloads, Payloads::Body) {
-        Vec::new()
+        Ok(Vec::new())
     } else {
-        read_attachments(&message, path, payloads)?
+        read_attachments(&message, path, payloads)
     };
-    Ok(ParsedEmail {
+    Ok(MessageParts {
         body_text,
         body_html,
         attachments,

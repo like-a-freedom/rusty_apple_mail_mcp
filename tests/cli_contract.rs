@@ -1932,3 +1932,90 @@ fn truncated_emlx_header_preserves_metadata_without_a_restart_loop() {
     assert_eq!(result["message"]["subject"], "Q3 Review");
     assert!(result["message"]["body"].is_null());
 }
+
+fn message_from_fixture(config: &MailConfig, flags: &[&str]) -> serde_json::Value {
+    let output = cli()
+        .env_clear()
+        .env("HOME", &config.mail_directory)
+        .arg("--mail-directory")
+        .arg(&config.mail_directory)
+        .args(["get-message", "--message-id", "1"])
+        .args(flags)
+        .output()
+        .expect("read");
+    assert!(output.status.success(), "{output:?}");
+    serde_json::from_slice(&output.stdout).expect("message")
+}
+
+#[test]
+fn unavailable_attachment_summary_keeps_the_body_and_continuation() {
+    let (_home, config) = make_test_config();
+    let mail = concat!(
+        "Message-ID: <msg1@mail>\nContent-Type: multipart/mixed; boundary=b\n\n",
+        "--b\nContent-Type: text/plain\n\nBody text\n",
+        "--b\nContent-Type: text/plain\nContent-Disposition: attachment; filename=other.txt\n\n\n--b--\n"
+    );
+    seed_emlx_in_account(&config, "account-a", "INBOX", 1, mail);
+    std::fs::write(
+        config
+            .mail_directory
+            .join("V10/account-a/INBOX.mbox/Attachments"),
+        "invalid",
+    )
+    .expect("blocked attachment directory");
+    let first = message_from_fixture(&config, &["--limit", "4"]);
+    assert_eq!(first["outcome"], "partial");
+    assert_eq!(first["message"]["body"], "Body");
+    assert_eq!(first["window"]["next_offset"], 4);
+    let guidance = first["guidance"].as_str().expect("guidance");
+    assert!(
+        guidance.contains("offset=4") && guidance.contains("attachment"),
+        "{guidance}"
+    );
+    let last = message_from_fixture(
+        &config,
+        &[
+            "--offset",
+            "4",
+            "--source-revision",
+            first["window"]["source_revision"]
+                .as_str()
+                .expect("revision"),
+        ],
+    );
+    assert_eq!(last["outcome"], "partial");
+    assert_eq!(last["message"]["body"], " text");
+    assert_eq!(last["window"]["complete"], true);
+    assert!(
+        last["guidance"]
+            .as_str()
+            .expect("guidance")
+            .contains("attachment")
+    );
+    let body = message_from_fixture(&config, &["--include-attachments-summary=false"]);
+    assert_eq!(body["outcome"], "success");
+    assert_eq!(body["message"]["body"], "Body text");
+}
+
+#[test]
+fn continuation_cannot_silently_discard_body_parameters() {
+    for flags in [
+        vec!["--include-body=false", "--offset", "1"],
+        vec!["--include-body=false", "--source-revision", "previous"],
+    ] {
+        let mut args = vec!["get-message", "--message-id", "1"];
+        args.extend(flags);
+        assert_failure(&args, 2, "usage_error");
+    }
+    assert_failure(
+        &[
+            "get-message",
+            "--message-id",
+            "2",
+            "--source-revision",
+            "previous",
+        ],
+        2,
+        "usage_error",
+    );
+}

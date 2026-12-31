@@ -83,10 +83,13 @@ Previews skip files with a missing or conflicting indexed Message-ID.
 If a message changes between lookup and reading, discard the previous window and
 restart at offset 0 after Mail finishes syncing.
 After Mail finishes syncing, retry `get-message` to refresh the file lookup. A full
-download takes precedence over its partial copy. To read only the body when the
-attachment directory is unavailable, pass `--include-attachments-summary false`.
+download takes precedence over its partial copy. If the attachment summary is
+unavailable, the body remains readable. Report the missing summary even if the
+last body window is complete. For body only, pass `--include-attachments-summary false`.
 For metadata alone, also pass `--include-body false`. Both options default to true.
-A partial response without a continuation offset cannot be resumed.
+Omit the offset and revision when disabling the body. If the body disappears
+during continuation, restart after sync. A partial response without a continuation
+offset cannot be resumed.
 
 Continue only when `window.next_offset` is present. Pass it with the returned
 `window.source_revision`. Restart at offset 0 if the source changed. HTML-only bodies

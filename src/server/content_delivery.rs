@@ -7,16 +7,63 @@
 use schemars::JsonSchema;
 use serde::Serialize;
 
-/// Default window size in bytes. Initial candidate pending corpus evaluation.
+/// Default window size in bytes.
 pub const DEFAULT_WINDOW_BYTES: usize = 8192;
 
 /// Maximum window size in bytes.
 pub const MAX_WINDOW_BYTES: usize = 65536;
 
-pub(crate) fn validate_limit(limit: usize) -> Result<(), crate::error::MailMcpError> {
-    (limit > 0).ok_or_else(|| crate::error::MailMcpError::Validation(
-        format!("Content limit must be positive. Use {DEFAULT_WINDOW_BYTES} bytes for the default window.")
-    ))
+use crate::error::MailMcpError;
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct WindowRequest<'a> {
+    offset: usize,
+    limit: usize,
+    expected: Option<&'a str>,
+}
+
+impl<'a> WindowRequest<'a> {
+    pub(crate) fn new(
+        offset: usize,
+        limit: usize,
+        expected: Option<&'a str>,
+    ) -> Result<Self, MailMcpError> {
+        (limit > 0).ok_or_else(|| MailMcpError::Validation(
+            format!("Content limit must be positive. Use {DEFAULT_WINDOW_BYTES} bytes for the default window.")
+        ))?;
+        Ok(Self {
+            offset,
+            limit: limit.min(MAX_WINDOW_BYTES),
+            expected,
+        })
+    }
+
+    pub(crate) fn is_continuation(self) -> bool {
+        self.offset != 0 || self.expected.is_some()
+    }
+
+    pub(crate) fn check(self, revision: &str) -> Result<(), DeliveryError> {
+        check_revision(revision, self.expected.unwrap_or(revision))
+    }
+
+    pub(crate) fn deliver(
+        self,
+        text: &str,
+        revision: &str,
+        format: (&str, Option<&str>),
+    ) -> Result<(String, ContentWindow), DeliveryError> {
+        let window = slice_content(
+            text.as_bytes(),
+            self.offset,
+            self.limit,
+            revision,
+            self.expected.unwrap_or(revision),
+            format.0,
+            format.1,
+        )?;
+        let chunk = text[self.offset..self.offset + window.bytes_returned].to_owned();
+        Ok((chunk, window))
+    }
 }
 
 /// A Content Window — a bounded slice of Canonical normalized content.

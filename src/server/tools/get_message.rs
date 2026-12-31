@@ -10,8 +10,9 @@ use crate::error::MailMcpError;
 use crate::mail::AttachmentStore;
 use crate::mail::EmlxLocator;
 use crate::mail::message_lookup::{load_accessible_message, locate_message_file};
-use crate::mail::parser::{Payloads, read_revision};
+use crate::mail::parser::{MessageParts, Payloads, read_parts};
 use crate::mail::raw_attachments_to_meta;
+use crate::server::content_delivery::WindowRequest;
 use crate::server::tools::ResponseOutcome;
 
 /// Parameters for the `get_message` tool.
@@ -130,6 +131,39 @@ pub struct GetMessageResult {
     pub attachments: Vec<AttachmentMeta>,
 }
 
+#[derive(Debug)]
+struct MessageRequest<'a> {
+    id: i64,
+    body: Option<WindowRequest<'a>>,
+    payloads: Payloads,
+}
+
+impl<'a> MessageRequest<'a> {
+    fn parse(params: &'a GetMessageParams) -> Result<Self, MailMcpError> {
+        let request = WindowRequest::new(
+            params.offset,
+            params.limit,
+            params.source_revision.as_deref(),
+        )?;
+        if !params.include_body && request.is_continuation() {
+            return Err(MailMcpError::Validation(
+                "Body continuation requires include_body=true.".into(),
+            ));
+        }
+        let id = crate::mail::message_lookup::parse_message_id(&params.message_id)?;
+        let payloads = if params.include_attachments_summary {
+            Payloads::Metadata
+        } else {
+            Payloads::Body
+        };
+        Ok(Self {
+            id,
+            body: params.include_body.then_some(request),
+            payloads,
+        })
+    }
+}
+
 /// Execute `get_message` using the repository trait.
 ///
 /// # Errors
@@ -141,8 +175,8 @@ pub fn get_message_with_conn(
     locator: &EmlxLocator<'_>,
     params: GetMessageParams,
 ) -> Result<GetMessageResponse, MailMcpError> {
-    crate::server::content_delivery::validate_limit(params.limit)?;
-    let id = crate::mail::message_lookup::parse_message_id(&params.message_id)?;
+    let request = MessageRequest::parse(&params)?;
+    let id = request.id;
     let read = if params.include_recipients {
         repo.message_with_recipients(id, |row| {
             crate::mail::message_lookup::is_accessible(config, row)
@@ -158,18 +192,32 @@ pub fn get_message_with_conn(
             id: params.message_id,
         });
     };
-    let path = (params.include_body || params.include_attachments_summary)
-        .then(|| locate_message_file(locator, config, &read.row))
-        .transpose()?;
-    let result = metadata(repo, read)?;
-    match path {
-        None => Ok(without_body(result)),
-        Some(None) => Ok(GetMessageResponse::partial(
-            result,
-            "No local message file matched this message inside the mailbox subtree. Check Mail sync status.",
-        )),
-        Some(Some(path)) => read_content(&path, id, result, &params),
+    if !params.include_body && !params.include_attachments_summary {
+        return Ok(without_body(metadata(repo, read)?));
     }
+    let path = locate_message_file(locator, config, &read.row)?;
+    let result = metadata(repo, read)?;
+    let Some(path) = path else {
+        return unavailable(
+            result,
+            request.body,
+            "No local message file matched this message inside the mailbox subtree. Check Mail sync status.",
+        );
+    };
+    read_content(&path, request, result)
+}
+
+fn unavailable(
+    result: GetMessageResult,
+    request: Option<WindowRequest<'_>>,
+    guidance: &str,
+) -> Result<GetMessageResponse, MailMcpError> {
+    if request.is_some_and(WindowRequest::is_continuation) {
+        return Err(MailMcpError::Validation(
+            "Source revision mismatch. Body unavailable. Restart at offset 0.".into(),
+        ));
+    }
+    Ok(GetMessageResponse::partial(result, guidance))
 }
 
 fn metadata(
@@ -212,74 +260,78 @@ fn without_body(result: GetMessageResult) -> GetMessageResponse {
 
 fn read_content(
     path: &crate::mail::locator::LocatedMessage,
-    id: i64,
-    mut result: GetMessageResult,
-    params: &GetMessageParams,
+    request: MessageRequest<'_>,
+    result: GetMessageResult,
 ) -> Result<GetMessageResponse, MailMcpError> {
-    let payloads = if params.include_attachments_summary {
-        Payloads::Metadata
-    } else {
-        Payloads::Body
-    };
-    let (parsed, source) = match read_revision(path, payloads) {
-        Ok(data) => data,
-        Err(MailMcpError::BodyFileNotFound { .. }) => {
-            return Ok(GetMessageResponse::partial(
+    let MessageRequest { body, payloads, .. } = request;
+    let (parts, source) = match read_parts(path, payloads) {
+        Ok(Some(data)) => data,
+        Ok(None) => {
+            return unavailable(
                 result,
-                "Message body file not found or unreadable. Check Mail sync status.",
-            ));
+                body,
+                "File is too large to read into memory. Check the original message in Apple Mail.",
+            );
         }
-        Err(MailMcpError::Validation(message)) if message.contains("too large to read") => {
-            return Ok(GetMessageResponse::partial(result, message));
+        Err(MailMcpError::BodyFileNotFound { .. }) => {
+            return unavailable(
+                result,
+                body,
+                "Message body file not found or unreadable. Check Mail sync status.",
+            );
         }
         Err(error) => return Err(error),
     };
-    if params.include_attachments_summary {
-        result.attachments = raw_attachments_to_meta(id, &parsed.attachments);
-    }
-    if !params.include_body {
-        return Ok(without_body(result));
-    }
-    let representation = if parsed.body_text.is_some() {
-        "plain_text"
-    } else {
-        "markdown_html"
-    };
-    let body = parsed.body_text.or_else(|| {
-        parsed
-            .body_html
-            .as_deref()
-            .map(crate::mail::html_to_markdown)
-    });
-    match body {
-        Some(text) => body_window(result, params, &text, (&source, representation)),
-        None if params.offset != 0 || params.source_revision.is_some() => {
-            Err(MailMcpError::Validation(
-                "Source revision mismatch. Body unavailable. Restart at offset 0.".into(),
-            ))
-        }
-        None => Ok(without_body(result)),
-    }
+    deliver_parts(result, request, parts, &source)
 }
 
-fn body_window(
+fn deliver_parts(
     mut result: GetMessageResult,
-    params: &GetMessageParams,
-    text: &str,
-    (source, representation): (&str, &str),
+    request: MessageRequest<'_>,
+    parts: MessageParts,
+    source: &str,
 ) -> Result<GetMessageResponse, MailMcpError> {
-    use crate::server::content_delivery::{MAX_WINDOW_BYTES, slice_content};
+    let missing_summary = match parts.attachments {
+        Ok(items) => {
+            result.attachments = raw_attachments_to_meta(request.id, &items);
+            false
+        }
+        Err(MailMcpError::Io(_) | MailMcpError::BodyFileNotFound { .. }) => true,
+        Err(error) => return Err(error),
+    };
+    let mut response = match request.body {
+        Some(request) => deliver_body(result, request, (parts.body_text, parts.body_html), source)?,
+        None => without_body(result),
+    };
+    if missing_summary {
+        response.outcome = ResponseOutcome::Partial;
+        let note = "The attachment summary is unavailable. Check Mail sync and permissions.";
+        response.guidance = Some(
+            response
+                .guidance
+                .map_or_else(|| note.to_owned(), |g| format!("{g} {note}")),
+        );
+    }
+    Ok(response)
+}
+
+fn deliver_body(
+    mut result: GetMessageResult,
+    request: WindowRequest<'_>,
+    body: (Option<String>, Option<String>),
+    source: &str,
+) -> Result<GetMessageResponse, MailMcpError> {
+    let (text, representation) = match body {
+        (Some(text), _) => (text, "plain_text"),
+        (None, Some(html)) => (crate::mail::html_to_markdown(&html), "markdown_html"),
+        (None, None) if request.is_continuation() => {
+            return unavailable(result, Some(request), "Body unavailable.");
+        }
+        (None, None) => return Ok(without_body(result)),
+    };
     let revision = crate::mail::revision::payload_revision(text.as_bytes(), source);
-    let window = slice_content(
-        text.as_bytes(),
-        params.offset,
-        params.limit.min(MAX_WINDOW_BYTES),
-        &revision,
-        params.source_revision.as_deref().unwrap_or(&revision),
-        representation,
-        None,
-    )?;
-    result.body = Some(text[window.offset..window.offset + window.bytes_returned].to_owned());
+    let (content, window) = request.deliver(&text, &revision, (representation, None))?;
+    result.body = Some(content);
     if let Some(offset) = window.next_offset {
         let guidance = format!(
             "Content window is partial. Pass offset={offset} and source_revision=\"{}\" to continue.",
