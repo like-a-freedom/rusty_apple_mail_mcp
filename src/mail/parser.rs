@@ -7,6 +7,7 @@
 //!
 //! We use the `mail-parser` crate to parse the RFC 2822 content.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -159,8 +160,17 @@ fn parse_emlx_internal(
 
     // Extract attachments
     let mut attachments = Vec::new();
-    let single_attachment = message.attachments().count() == 1;
-    for (attachment_index, attachment) in message.attachments().enumerate() {
+    let mut names = HashMap::new();
+    for part in message.attachments() {
+        if let Some(name) = part
+            .attachment_name()
+            .and_then(sanitize_attachment_filename)
+        {
+            *names.entry(name.to_owned()).or_insert(0usize) += 1;
+        }
+    }
+    let external = std::cell::LazyCell::new(|| external_files(path));
+    for attachment in message.attachments() {
         let filename = attachment.attachment_name().map(ToString::to_string);
 
         // Get MIME type as string
@@ -169,16 +179,14 @@ fn parse_emlx_internal(
             |content_type| content_type_to_mime(&content_type),
         );
 
-        let (size_bytes, content) = resolve_attachment_payload(
-            path,
-            filename.as_deref(),
-            attachment_index,
-            attachment.decoded().as_ref(),
-            PayloadOptions {
-                include_attachment_content,
-                single_attachment,
-            },
-        );
+        let data = attachment.decoded();
+        let file = filename
+            .as_deref()
+            .and_then(sanitize_attachment_filename)
+            .filter(|name| data.is_empty() && names.get(*name) == Some(&1))
+            .and_then(|name| external.as_ref()?.get(name)?.as_deref());
+        let (size_bytes, content) =
+            resolve_attachment_payload(file, data.as_ref(), include_attachment_content);
 
         // Check if inline based on content disposition
         let is_inline = attachment
@@ -201,23 +209,11 @@ fn parse_emlx_internal(
     })
 }
 
-#[derive(Debug, Clone, Copy)]
-struct PayloadOptions {
-    include_attachment_content: bool,
-    single_attachment: bool,
-}
-
 fn resolve_attachment_payload(
-    emlx_path: &Path,
-    filename: Option<&str>,
-    attachment_index: usize,
+    external_path: Option<&Path>,
     embedded_bytes: &[u8],
-    options: PayloadOptions,
+    include_attachment_content: bool,
 ) -> (u64, Option<Vec<u8>>) {
-    let PayloadOptions {
-        include_attachment_content,
-        single_attachment,
-    } = options;
     if !embedded_bytes.is_empty() {
         return (
             embedded_bytes.len() as u64,
@@ -225,16 +221,14 @@ fn resolve_attachment_payload(
         );
     }
 
-    if let Some(external_path) =
-        find_external_attachment_file(emlx_path, filename, attachment_index, single_attachment)
-    {
-        let size_bytes = fs::metadata(&external_path)
+    if let Some(external_path) = external_path {
+        let size_bytes = fs::metadata(external_path)
             .map(|meta| meta.len())
             .unwrap_or(0);
         let content = if include_attachment_content {
             // Fail soft like the previous `fs::read(..).ok()`, but bounded: an
             // oversized external file is reported as size without content.
-            match read_file_bounded(&external_path, MAX_EXTERNAL_ATTACHMENT_BYTES) {
+            match read_file_bounded(external_path, MAX_EXTERNAL_ATTACHMENT_BYTES) {
                 Ok(bytes) => Some(bytes),
                 Err(MailMcpError::Validation(msg)) => {
                     tracing::warn!("attachment content skipped: {msg}");
@@ -257,47 +251,28 @@ fn resolve_attachment_payload(
     (0, None)
 }
 
-fn find_external_attachment_file(
-    emlx_path: &Path,
-    filename: Option<&str>,
-    attachment_index: usize,
-    single_attachment: bool,
-) -> Option<PathBuf> {
-    let filename = filename?;
-    // Attachment filenames come from MIME headers and are attacker-controlled;
-    // only a single plain path component may be used for the lookup.
-    let filename = sanitize_attachment_filename(filename)?;
-    let attachments_dir = external_attachments_message_dir(emlx_path)?;
-
-    let direct_candidate = attachments_dir
-        .join((attachment_index + 1).to_string())
-        .join(filename);
-    let trusted_root = attachments_dir.parent()?.parent()?;
-    if direct_candidate.is_file()
-        && crate::mail::locator::is_local_file_tree(trusted_root, &direct_candidate)
-    {
-        return Some(direct_candidate);
-    }
-
-    if !single_attachment {
+// Mail may number attachment directories by MIME part or by attachment.
+// Require one matching filename on each side, even for an exact numeric path.
+fn external_files(emlx_path: &Path) -> Option<HashMap<String, Option<PathBuf>>> {
+    let dir = external_attachments_message_dir(emlx_path)?;
+    let root = dir.parent()?.parent()?;
+    if !crate::mail::locator::is_local_file_tree(root, &dir) {
         return None;
     }
-
-    // Legacy Mail directories may number MIME parts instead of attachments.
-    // Only a single unambiguous MIME attachment can use filename discovery.
-    let mut candidates = WalkDir::new(&attachments_dir)
-        .max_depth(4)
-        .into_iter()
-        .filter_map(Result::ok)
-        .filter_map(|entry| {
-            let path = entry.path();
-            (entry.file_type().is_file()
-                && crate::mail::locator::is_local_file_tree(trusted_root, path)
-                && path.file_name().and_then(|name| name.to_str()) == Some(filename))
-            .then(|| path.to_path_buf())
-        });
-    let candidate = candidates.next()?;
-    candidates.next().is_none().then_some(candidate)
+    let mut files = HashMap::new();
+    for entry in WalkDir::new(&dir).max_depth(4) {
+        let entry = entry.ok()?;
+        if entry.file_type().is_file()
+            && crate::mail::locator::is_local_file_tree(root, entry.path())
+        {
+            let name = entry.file_name().to_str()?.to_owned();
+            files
+                .entry(name)
+                .and_modify(|candidate| *candidate = None)
+                .or_insert_with(|| Some(entry.into_path()));
+        }
+    }
+    Some(files)
 }
 
 fn external_attachments_message_dir(emlx_path: &Path) -> Option<PathBuf> {
@@ -641,10 +616,41 @@ Hello, World!
         let parsed = parse_emlx(&path).unwrap();
         assert_eq!(parsed.attachments.len(), 2);
         assert!(parsed.attachments[0].content.is_none());
-        assert_eq!(
-            parsed.attachments[1].content.as_deref(),
-            Some(b"second attachment".as_slice())
-        );
+        assert!(parsed.attachments[1].content.is_none());
+        fs::create_dir_all(dir.join("Attachments/1/3")).unwrap();
+        fs::write(dir.join("Attachments/1/3/notes.txt"), "ambiguous").unwrap();
+        let parsed = parse_emlx(&path).unwrap();
+        assert!(parsed.attachments.iter().all(|a| a.content.is_none()));
+    }
+
+    #[test]
+    fn external_attachments_resolve_unique_names_in_either_numbering_scheme() {
+        for start in [1, 2] {
+            let home = TempDir::new().unwrap();
+            let dir = home.path();
+            fs::create_dir_all(dir.join("Messages")).unwrap();
+            let mut email = String::from(
+                "Content-Type: multipart/mixed; boundary=b\n\n--b\nContent-Type: text/plain\n\nBody\n",
+            );
+            for (index, name) in ["a.txt", "b.txt"].iter().enumerate() {
+                let part = dir.join(format!("Attachments/1/{}", index + start));
+                fs::create_dir_all(&part).unwrap();
+                fs::write(part.join(name), name).unwrap();
+                email.push_str(&format!("--b\nContent-Type: text/plain\nContent-Disposition: attachment; filename={name}\n\n\n"));
+            }
+            email.push_str("--b--\n");
+            let path = dir.join("Messages/1.emlx");
+            fs::write(&path, format!("{}\n{email}", email.len())).unwrap();
+            let parsed = parse_emlx(&path).unwrap();
+            assert_eq!(
+                parsed.attachments[0].content.as_deref(),
+                Some(b"a.txt".as_slice())
+            );
+            assert_eq!(
+                parsed.attachments[1].content.as_deref(),
+                Some(b"b.txt".as_slice())
+            );
+        }
     }
 
     #[cfg(unix)]
@@ -659,8 +665,8 @@ Hello, World!
         fs::create_dir_all(&dir).unwrap();
         std::os::unix::fs::symlink(&outside, dir.join("notes.txt")).unwrap();
         assert!(
-            find_external_attachment_file(&messages.join("1.emlx"), Some("notes.txt"), 0, true)
-                .is_none()
+            external_files(&messages.join("1.emlx"))
+                .is_none_or(|files| !files.contains_key("notes.txt"))
         );
     }
 

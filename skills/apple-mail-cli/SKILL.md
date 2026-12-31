@@ -89,7 +89,8 @@ Attachment IDs come from `get-message` output and look like `{message_id}:{index
 `window.extraction_limitations` separately. A PDF, PPTX or XLSX can return `partial`
 with `complete: true` and no next offset. Report the limitation and stop paging.
 For XLSX only `xl/worksheets/sheet1.xml` is extracted. It can differ from the first visible sheet.
-If an external attachment cannot be matched safely, report it as unavailable.
+External filenames must be unique in both the message and its attachment directory.
+Report ambiguous files as unavailable.
 
 Done when: every attachment you cite is complete for delivery, partial with its continuation
 closed, or reported with its extraction limitation.

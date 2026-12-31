@@ -301,6 +301,11 @@ pub fn get_message_with_conn(
                         ))
                     };
                 }
+                if params.offset != 0 || params.source_revision.is_some() {
+                    return Err(MailMcpError::Validation(
+                        "Source revision mismatch. Body unavailable. Restart at offset 0.".into(),
+                    ));
+                }
             }
 
             if params.include_attachments_summary {
@@ -707,6 +712,11 @@ mod tests {
             source_revision: Some(first.source_revision),
             ..params
         };
+        let error =
+            get_message_with_conn(&config, &repo, &test_locator(), next.clone()).unwrap_err();
+        assert!(error.to_string().contains("revision mismatch"));
+        let email = "Content-Type: application/octet-stream\nContent-Disposition: attachment; filename=f.bin\n\nbytes";
+        fs::write(&path, format!("{}\n{email}", email.len())).unwrap();
         let error = get_message_with_conn(&config, &repo, &test_locator(), next).unwrap_err();
         assert!(error.to_string().contains("revision mismatch"));
     }
