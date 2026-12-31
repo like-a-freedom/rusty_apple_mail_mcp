@@ -14,6 +14,14 @@ use crate::mail::cache::{
     traits::{Cache, HeaderCache, MailboxIndexCache, PathCache},
 };
 
+// These outer locks protect only handles. The caches synchronize their own
+// contents, so an interrupted caller cannot invalidate the handle.
+fn cache<T>(handle: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
+    handle
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Central registry holding all mail-related caches.
 ///
 /// This struct provides a unified interface for accessing different cache types
@@ -67,25 +75,25 @@ impl CacheRegistry {
 
     /// Clear all caches.
     pub fn clear_all(&self) {
-        self.path_cache.write().unwrap().clear();
-        self.header_cache.write().unwrap().clear();
-        self.mailbox_index_cache.write().unwrap().clear();
+        cache(&self.path_cache).clear();
+        cache(&self.header_cache).clear();
+        cache(&self.mailbox_index_cache).clear();
     }
 
     /// Get the total number of entries across all caches.
     pub fn total_len(&self) -> usize {
-        self.path_cache.read().unwrap().len()
-            + self.header_cache.read().unwrap().len()
-            + self.mailbox_index_cache.read().unwrap().len()
+        cache(&self.path_cache).len()
+            + cache(&self.header_cache).len()
+            + cache(&self.mailbox_index_cache).len()
     }
 }
 
 impl Clone for CacheRegistry {
     fn clone(&self) -> Self {
         Self {
-            path_cache: RwLock::new(self.path_cache.read().unwrap().clone()),
-            header_cache: RwLock::new(self.header_cache.read().unwrap().clone()),
-            mailbox_index_cache: RwLock::new(self.mailbox_index_cache.read().unwrap().clone()),
+            path_cache: RwLock::new(cache(&self.path_cache).clone()),
+            header_cache: RwLock::new(cache(&self.header_cache).clone()),
+            mailbox_index_cache: RwLock::new(cache(&self.mailbox_index_cache).clone()),
         }
     }
 }
@@ -96,62 +104,56 @@ impl CacheRegistry {
 
     /// Get a path from the path cache.
     pub fn get_path(&self, key: &CacheKey) -> Option<PathBuf> {
-        self.path_cache.read().unwrap().get(key)
+        cache(&self.path_cache).get(key)
     }
 
     /// Get a valid path from the path cache (checks filesystem existence).
     pub fn get_valid_path(&self, key: &CacheKey) -> Option<PathBuf> {
-        self.path_cache.read().unwrap().get_valid(key)
+        cache(&self.path_cache).get_valid(key)
     }
 
     /// Insert a path into the path cache.
     pub fn insert_path(&self, key: CacheKey, path: PathBuf) {
-        self.path_cache.write().unwrap().insert(key, path);
+        cache(&self.path_cache).insert(key, path);
     }
 
     /// Check if a path is cached.
     pub fn contains_path(&self, key: &CacheKey) -> bool {
-        self.path_cache.read().unwrap().contains(key)
+        cache(&self.path_cache).contains(key)
     }
 
     // Header cache convenience methods
 
     /// Get a header from the header cache.
     pub fn get_header(&self, path: &PathBuf) -> Option<Option<String>> {
-        self.header_cache.read().unwrap().get(path)
+        cache(&self.header_cache).get(path)
     }
 
     /// Insert a header into the header cache.
     pub fn insert_header(&self, path: PathBuf, header: Option<String>) {
-        self.header_cache.write().unwrap().insert(path, header);
+        cache(&self.header_cache).insert(path, header);
     }
 
     /// Cache a path as headerless.
     pub fn cache_headerless(&self, path: PathBuf) {
-        self.header_cache.write().unwrap().cache_headerless(path);
+        cache(&self.header_cache).cache_headerless(path);
     }
 
     /// Cache a path with its header.
     pub fn cache_with_header(&self, path: PathBuf, header: String) {
-        self.header_cache
-            .write()
-            .unwrap()
-            .cache_with_header(path, header);
+        cache(&self.header_cache).cache_with_header(path, header);
     }
 
     /// Check if a header is cached.
     pub fn contains_header(&self, path: &PathBuf) -> bool {
-        self.header_cache.read().unwrap().contains(path)
+        cache(&self.header_cache).contains(path)
     }
 
     // Mailbox index cache convenience methods
 
     /// Check if a mailbox index is cached.
     pub fn contains_mailbox_index(&self, path: &PathBuf) -> bool {
-        self.mailbox_index_cache
-            .read()
-            .unwrap()
-            .contains_index(path)
+        cache(&self.mailbox_index_cache).contains_index(path)
     }
 
     /// Get a raw mailbox index.
@@ -159,7 +161,7 @@ impl CacheRegistry {
         &self,
         path: &PathBuf,
     ) -> Option<crate::mail::cache::traits::MailboxIndex> {
-        self.mailbox_index_cache.read().unwrap().get_raw(path)
+        cache(&self.mailbox_index_cache).get_raw(path)
     }
 
     /// Insert a mailbox index.
@@ -168,26 +170,17 @@ impl CacheRegistry {
         path: PathBuf,
         index: crate::mail::cache::traits::MailboxIndex,
     ) {
-        self.mailbox_index_cache
-            .write()
-            .unwrap()
-            .insert(path, index);
+        cache(&self.mailbox_index_cache).insert(path, index);
     }
 
     /// Lookup a path by header in a mailbox index.
     pub fn lookup_mailbox_by_header(&self, mailbox_path: &Path, header: &str) -> Option<PathBuf> {
-        self.mailbox_index_cache
-            .read()
-            .unwrap()
-            .lookup_by_header(mailbox_path, header)
+        cache(&self.mailbox_index_cache).lookup_by_header(mailbox_path, header)
     }
 
     /// Lookup a path by stem in a mailbox index.
     pub fn lookup_mailbox_by_stem(&self, mailbox_path: &Path, stem: &str) -> Option<PathBuf> {
-        self.mailbox_index_cache
-            .read()
-            .unwrap()
-            .lookup_by_stem(mailbox_path, stem)
+        cache(&self.mailbox_index_cache).lookup_by_stem(mailbox_path, stem)
     }
 }
 
@@ -195,6 +188,21 @@ impl CacheRegistry {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn registry_recovers_when_a_cache_writer_panics() {
+        let registry = CacheRegistry::new();
+        let result = std::panic::catch_unwind(|| {
+            let _guard = registry.path_cache().write().expect("lock");
+            panic!("simulated failed writer");
+        });
+        assert!(result.is_err());
+        let key = CacheKey::new("/", 1);
+        registry.insert_path(key.clone(), PathBuf::from("1.emlx"));
+        assert!(registry.contains_path(&key));
+        registry.clear_all();
+        assert_eq!(registry.total_len(), 0);
+    }
 
     #[test]
     fn test_registry_new() {

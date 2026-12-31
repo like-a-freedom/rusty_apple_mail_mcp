@@ -67,7 +67,7 @@ pub(crate) fn read_attachment(
             id: message_id.to_string(),
         }
     })?;
-    let path = locate_message_file(locator, config, &row).ok_or_else(|| {
+    let path = locate_message_file(locator, config, &row)?.ok_or_else(|| {
         MailMcpError::Validation(
             "Message body file not found on disk (emlx missing). Check Mail sync status.".into(),
         )

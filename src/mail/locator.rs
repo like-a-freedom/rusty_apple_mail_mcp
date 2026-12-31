@@ -68,7 +68,9 @@ impl<'a> EmlxLocator<'a> {
             numeric_hints,
             message_id_header,
         );
-        self.locate(request, LookupMode::Full)
+        self.locate(request, LookupMode::Full, AccountLayout::Legacy)
+            .ok()
+            .flatten()
     }
 
     /// Locate the `.emlx` file using cache and direct-path heuristics only.
@@ -114,7 +116,9 @@ impl<'a> EmlxLocator<'a> {
             numeric_hints,
             message_id_header,
         );
-        self.locate(request, LookupMode::Quick)
+        self.locate(request, LookupMode::Quick, AccountLayout::Legacy)
+            .ok()
+            .flatten()
     }
 
     pub(crate) fn locate_row(
@@ -122,7 +126,10 @@ impl<'a> EmlxLocator<'a> {
         config: &crate::config::MailConfig,
         row: &crate::db::MessageRow,
         mode: LookupMode,
-    ) -> Option<PathBuf> {
+    ) -> std::io::Result<Option<PathBuf>> {
+        let Some(url) = row.mailbox_url.as_deref() else {
+            return Ok(None);
+        };
         let hints = row
             .global_message_id
             .map(|id| id.to_string())
@@ -131,110 +138,120 @@ impl<'a> EmlxLocator<'a> {
             .collect::<Vec<_>>();
         let request = Lookup::new(
             config.mail_directory.join(&config.mail_version),
-            row.mailbox_url.as_deref()?,
+            url,
             row.rowid,
             &hints,
             row.message_id_header
                 .as_deref()
+                .filter(|id| is_header(id))
                 .or(row.message_id.as_deref()),
         );
-        self.locate(request, mode)
+        // Index rows identify an exact account. A prefixed legacy directory
+        // can itself belong to another account, even with identical headers.
+        self.locate(request, mode, AccountLayout::Exact)
     }
 
-    fn locate(&self, request: Lookup<'_>, mode: LookupMode) -> Option<PathBuf> {
-        for dir in candidate_mailbox_directories(&request.key.mail_root, request.url) {
-            if !is_local_file_tree(&request.key.mail_root, &dir) {
+    fn locate(
+        &self,
+        request: Lookup<'_>,
+        mode: LookupMode,
+        layout: AccountLayout,
+    ) -> std::io::Result<Option<PathBuf>> {
+        let root = &request.key.mail_root;
+        let candidates = candidate_mailbox_directories(root, request.url, layout);
+        for dir in candidates {
+            let Some(host) = dir
+                .strip_prefix(root)
+                .ok()
+                .and_then(|path| path.iter().next())
+            else {
+                continue;
+            };
+            if !is_local_file_tree(root, &dir) || !exact_entry(root, host)? {
                 continue;
             }
-            if let Some(path) = self.locate_in(&dir, &request, mode) {
+            if let Some(path) = self.locate_in(&dir, &request, mode)? {
                 // The cache and the caller each own the resolved path.
                 self.registry.insert_path(request.key, path.clone());
-                return Some(path);
+                return Ok(Some(path));
             }
         }
-        None
+        Ok(None)
     }
 
-    fn locate_in(&self, dir: &Path, request: &Lookup<'_>, mode: LookupMode) -> Option<PathBuf> {
-        let valid = |path: &PathBuf| request.accepts(dir, path);
-        if let Some(header) = request.header
-            && let Some(path) = self.lookup_mailbox_header_cached(dir, header).filter(valid)
+    fn locate_in(
+        &self,
+        dir: &Path,
+        request: &Lookup<'_>,
+        mode: LookupMode,
+    ) -> std::io::Result<Option<PathBuf>> {
+        let cached_header = request
+            .header
+            .and_then(|id| self.lookup_mailbox_header_cached(dir, id));
+        let cached_path = self.registry.get_valid_path(&request.key);
+        let direct = request
+            .ids
+            .iter()
+            .filter_map(|id| find_candidate_in_mailbox_dir(dir, id));
+        let indexed = self.registry.lookup_mailbox_by_stem(dir, &request.ids[0]);
+        for path in cached_header
+            .into_iter()
+            .chain(cached_path)
+            .chain(direct)
+            .chain(indexed)
         {
-            return Some(path);
-        }
-        if let Some(path) = self.registry.get_valid_path(&request.key).filter(valid) {
-            return Some(path);
-        }
-        for id in &request.ids {
-            if let Some(path) =
-                find_candidate_in_mailbox_dir(dir, std::slice::from_ref(id)).filter(valid)
-            {
-                return Some(path);
+            if request.accepts(dir, &path)? {
+                return Ok(Some(path));
             }
         }
-        self.index_match(dir, request, mode)
+        if matches!(mode, LookupMode::Quick) {
+            return Ok(None);
+        }
+        self.scan_mailbox(dir, request)
     }
 
-    fn index_match(&self, dir: &Path, request: &Lookup<'_>, mode: LookupMode) -> Option<PathBuf> {
-        if let Some(header) = request.header {
-            if matches!(mode, LookupMode::Full)
-                && let Some(path) = self.lookup_mailbox_header(dir, header)
-                && request.accepts(dir, &path)
-            {
-                return Some(path);
-            }
-            // Only a confirmed headerless exact row can be used after the header search.
-            let row = find_candidate_in_mailbox_dir(dir, &request.ids[..1])
-                .or_else(|| self.registry.lookup_mailbox_by_stem(dir, &request.ids[0]))?;
-            return (is_local_file_tree(dir, &row)
-                && matches!(extract_message_id_header_uncached(&row), Ok(None)))
-            .then_some(row);
-        }
-        if matches!(mode, LookupMode::Full)
-            && !self.registry.contains_mailbox_index(&dir.to_path_buf())
+    fn scan_mailbox(&self, dir: &Path, request: &Lookup<'_>) -> std::io::Result<Option<PathBuf>> {
+        let candidate = match request.header {
+            Some(header) => self.lookup_mailbox_header(dir, header),
+            None => self.refresh_stem(dir, &request.ids[0]),
+        };
+        if let Some(path) = candidate
+            && request.accepts(dir, &path)?
         {
-            self.registry
-                .insert_mailbox_index(dir.to_owned(), build_mailbox_index(dir)?);
+            return Ok(Some(path));
         }
-        request.ids.iter().find_map(|id| {
-            self.registry
-                .lookup_mailbox_by_stem(dir, id)
-                .filter(|path| request.accepts(dir, path))
-        })
+        // Preserve the exact-row fallback for Mail exports that omit the
+        // header, but only after a fresh scan for a positive identity match.
+        if request.header.is_some()
+            && let Some(row) = self.registry.lookup_mailbox_by_stem(dir, &request.ids[0])
+            && is_mailbox_message(dir, &row)
+            && matches!(extract_message_id_header_uncached(&row), Ok(None))
+        {
+            return Ok(Some(row));
+        }
+        Ok(None)
     }
 
+    fn refresh_stem(&self, dir: &Path, stem: &str) -> Option<PathBuf> {
+        let index = build_mailbox_index(dir)?;
+        let matched = index.by_stem.get(stem).cloned();
+        self.registry.insert_mailbox_index(dir.to_owned(), index);
+        matched
+    }
+
+    // Called only after cached and direct candidates failed validation. Mail can
+    // add files or reuse existing names without changing the mailbox root mtime.
     fn lookup_mailbox_header(
         &self,
         mailbox_dir: &Path,
         message_id_header: &str,
     ) -> Option<PathBuf> {
-        if let Some(path) = self.lookup_mailbox_header_cached(mailbox_dir, message_id_header) {
-            return Some(path);
-        }
-
-        let mailbox_path = mailbox_dir.to_path_buf();
-        let mut index = {
-            if self.registry.contains_mailbox_index(&mailbox_path) {
-                self.registry.get_mailbox_index(&mailbox_path)?
-            } else {
-                let mut new_index = build_mailbox_index(mailbox_dir)?;
-                ensure_mailbox_headers(&mut new_index);
-                let matched = new_index.by_header.get(message_id_header).cloned();
-                self.registry.insert_mailbox_index(mailbox_path, new_index);
-                return matched;
-            }
-        };
-
+        let mut index = build_mailbox_index(mailbox_dir)?;
         ensure_mailbox_headers(&mut index);
-        if let Some(found) = index.by_header.get(message_id_header)
-            && found.exists()
-        {
-            let result = found.clone();
-            self.registry.insert_mailbox_index(mailbox_path, index);
-            return Some(result);
-        }
-        self.registry.insert_mailbox_index(mailbox_path, index);
-        None
+        let matched = index.by_header.get(&header_key(message_id_header)).cloned();
+        self.registry
+            .insert_mailbox_index(mailbox_dir.to_owned(), index);
+        matched
     }
 
     fn lookup_mailbox_header_cached(
@@ -243,7 +260,7 @@ impl<'a> EmlxLocator<'a> {
         message_id_header: &str,
     ) -> Option<PathBuf> {
         self.registry
-            .lookup_mailbox_by_header(mailbox_dir, message_id_header)
+            .lookup_mailbox_by_header(mailbox_dir, &header_key(message_id_header))
     }
 }
 #[derive(Clone, Copy, Debug)]
@@ -268,9 +285,14 @@ impl<'a> Lookup<'a> {
         hints: &[String],
         header: Option<&'a str>,
     ) -> Self {
+        let header = header.filter(|id| is_header(id));
         let mut ids = vec![row.to_string()];
         for hint in hints {
-            if !hint.is_empty() && hint.bytes().all(|b| b.is_ascii_digit()) && !ids.contains(hint) {
+            if header.is_some()
+                && !hint.is_empty()
+                && hint.bytes().all(|b| b.is_ascii_digit())
+                && !ids.contains(hint)
+            {
                 ids.push(hint.to_owned());
             }
         }
@@ -278,27 +300,84 @@ impl<'a> Lookup<'a> {
             key: CacheKey::new(root, row),
             url,
             ids,
-            header: header.filter(|h| !h.is_empty() && !h.bytes().all(|b| b.is_ascii_digit())),
+            header,
         }
     }
 
-    fn accepts(&self, dir: &Path, path: &Path) -> bool {
-        if !path.is_file() || !is_local_file_tree(dir, path) {
-            return false;
+    fn accepts(&self, dir: &Path, path: &Path) -> std::io::Result<bool> {
+        if !is_mailbox_message(dir, path) {
+            return Ok(false);
         }
         let name = path
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or_default();
         let Some(expected) = self.header else {
-            return matches_candidate(name, &self.ids);
+            return Ok(matches_candidate(name, &self.ids));
         };
         // A path may be reused after sync. Never validate against a cached header.
         match extract_message_id_header_uncached(path) {
-            Ok(Some(found)) => found.trim_matches(['<', '>']) == expected.trim_matches(['<', '>']),
-            Ok(None) | Err(_) => false,
+            Ok(Some(found)) => {
+                Ok(found.trim_matches(['<', '>']) == expected.trim_matches(['<', '>']))
+            }
+            Ok(None) => Ok(false),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound
+                        | std::io::ErrorKind::InvalidData
+                        | std::io::ErrorKind::UnexpectedEof
+                ) =>
+            {
+                Ok(false)
+            }
+            Err(error) => Err(error),
         }
     }
+}
+
+fn is_header(id: &str) -> bool {
+    !id.is_empty() && !id.bytes().all(|b| b.is_ascii_digit())
+}
+
+#[derive(Clone, Copy, Debug)]
+enum AccountLayout {
+    Exact,
+    Legacy,
+}
+
+fn exact_entry(root: &Path, host: &std::ffi::OsStr) -> std::io::Result<bool> {
+    for entry in fs::read_dir(root)? {
+        if entry?.file_name() == host {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn header_key(value: &str) -> String {
+    format!("<{}>", value.trim_matches(['<', '>']))
+}
+
+fn is_storage_directory(path: &Path) -> bool {
+    path.file_name()
+        .is_none_or(|name| !name.eq_ignore_ascii_case("Attachments"))
+        && path
+            .extension()
+            .is_none_or(|ext| !ext.eq_ignore_ascii_case("mbox"))
+}
+
+fn is_mailbox_message(dir: &Path, path: &Path) -> bool {
+    path.parent()
+        .and_then(Path::file_name)
+        .is_some_and(|name| name == "Messages")
+        && path.strip_prefix(dir).is_ok_and(|relative| {
+            relative
+                .iter()
+                .all(|part| is_storage_directory(Path::new(part)))
+        })
+        && is_local_file_tree(dir, path)
+        && path.is_file()
 }
 
 fn is_local_file_tree(root: &Path, path: &Path) -> bool {
@@ -324,13 +403,20 @@ pub(super) fn check_local_file_tree(root: &Path, path: &Path) -> std::io::Result
     Ok(true)
 }
 
-fn candidate_mailbox_directories(base_path: &Path, mailbox_url: &str) -> Vec<PathBuf> {
+fn candidate_mailbox_directories(
+    base_path: &Path,
+    mailbox_url: &str,
+    layout: AccountLayout,
+) -> Vec<PathBuf> {
     let Some(parsed) = MailboxUrl::parse(mailbox_url) else {
         return Vec::new();
     };
 
     let mut roots = vec![base_path.join(parsed.account_host())];
-    if parsed.account_host().contains('@') && mailbox_url.starts_with("imap://") {
+    if matches!(layout, AccountLayout::Legacy)
+        && parsed.account_host().contains('@')
+        && mailbox_url.starts_with("imap://")
+    {
         roots.push(base_path.join(format!("IMAP-{}", parsed.account_host())));
     }
 
@@ -361,80 +447,44 @@ fn matches_candidate(file_name: &str, candidate_ids: &[String]) -> bool {
     })
 }
 
-fn find_candidate_in_mailbox_dir(mailbox_dir: &Path, candidate_ids: &[String]) -> Option<PathBuf> {
-    for candidate_id in candidate_ids {
-        let [emlx_name, partial_name] = file_name_candidates(candidate_id);
-
-        for file_name in [&emlx_name, &partial_name] {
-            let direct_messages = mailbox_dir.join("Messages").join(file_name);
-            if direct_messages.exists() {
-                return Some(direct_messages);
-            }
-        }
-
-        for entry in fs::read_dir(mailbox_dir).ok()?.filter_map(Result::ok) {
-            let child = entry.path();
-            if !child.is_dir() {
-                continue;
-            }
-
-            for file_name in [&emlx_name, &partial_name] {
-                let child_messages = child.join("Messages").join(file_name);
-                if child_messages.exists() {
-                    return Some(child_messages);
-                }
-            }
-
-            let data_root = child.join("Data");
-            if !data_root.is_dir() {
-                continue;
-            }
-
-            if let Some(path) = find_candidate_in_hashed_data_dir(&data_root, candidate_id) {
-                return Some(path);
-            }
-
-            for level_one in fs::read_dir(&data_root).ok()?.filter_map(Result::ok) {
-                let level_one_path = level_one.path();
-                if !level_one_path.is_dir() {
-                    continue;
-                }
-
-                for level_two in fs::read_dir(&level_one_path).ok()?.filter_map(Result::ok) {
-                    let level_two_path = level_two.path();
-                    if !level_two_path.is_dir() {
-                        continue;
-                    }
-
-                    for file_name in [&emlx_name, &partial_name] {
-                        let hashed_messages = level_two_path.join("Messages").join(file_name);
-                        if hashed_messages.exists() {
-                            return Some(hashed_messages);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    None
+fn storage_children(dir: &Path) -> impl Iterator<Item = PathBuf> + use<> {
+    fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .map(|entry| entry.path())
+        .filter(|path| is_storage_directory(path))
 }
 
-fn find_candidate_in_hashed_data_dir(data_root: &Path, candidate_id: &str) -> Option<PathBuf> {
-    let bucket_segments = hashed_data_bucket_segments(candidate_id)?;
-    let [emlx_name, partial_name] = file_name_candidates(candidate_id);
-
-    for file_name in [&emlx_name, &partial_name] {
-        let hashed_messages = bucket_segments
+fn find_candidate_in_mailbox_dir(mailbox_dir: &Path, id: &str) -> Option<PathBuf> {
+    let names = file_name_candidates(id);
+    let probe = |dir: &Path| {
+        let messages = dir.join("Messages");
+        names
             .iter()
-            .fold(data_root.to_path_buf(), |path, segment| path.join(segment));
-        let hashed_messages = hashed_messages.join("Messages").join(file_name);
-        if hashed_messages.exists() {
-            return Some(hashed_messages);
-        }
-    }
-
-    None
+            .map(|name| messages.join(name))
+            .find(|path| path.is_file())
+    };
+    probe(mailbox_dir).or_else(|| {
+        storage_children(mailbox_dir).find_map(|child| {
+            if let Some(path) = probe(&child) {
+                return Some(path);
+            }
+            let data = child.join("Data");
+            if !data.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
+                return None;
+            }
+            if let Some(segments) = hashed_data_bucket_segments(id)
+                && let Some(path) = probe(&data.join(segments.iter().collect::<PathBuf>()))
+            {
+                return Some(path);
+            }
+            storage_children(&data)
+                .flat_map(|level| storage_children(&level))
+                .find_map(|bucket| probe(&bucket))
+        })
+    })
 }
 
 fn hashed_data_bucket_segments(candidate_id: &str) -> Option<Vec<String>> {
@@ -459,9 +509,16 @@ fn build_mailbox_index(mailbox_dir: &Path) -> Option<MailboxIndex> {
     for entry in WalkDir::new(mailbox_dir)
         .max_depth(8)
         .into_iter()
+        .filter_entry(|entry| entry.depth() == 0 || is_storage_directory(entry.path()))
         .filter_map(Result::ok)
     {
-        if !entry.file_type().is_file() {
+        if !entry.file_type().is_file()
+            || entry
+                .path()
+                .parent()
+                .and_then(Path::file_name)
+                .is_none_or(|name| name != "Messages")
+        {
             continue;
         }
         let Some(file_name) = entry.file_name().to_str() else {
@@ -495,7 +552,7 @@ fn ensure_mailbox_headers(index: &mut MailboxIndex) {
         if let Ok(Some(header)) = extract_message_id_header_uncached(path) {
             index
                 .by_header
-                .entry(header)
+                .entry(header_key(&header))
                 .or_insert_with(|| path.clone());
         }
     }
@@ -620,6 +677,109 @@ mod tests {
                     .locate_emlx_quick_with_hints(home.path(), "V10", url, 1, &[], id)
                     .is_none()
             );
+        }
+    }
+
+    #[test]
+    fn lookup_rejects_case_aliases_and_unverified_numeric_hints() {
+        let home = TempDir::new().expect("home");
+        let dir = home.path().join("V10/ACCOUNT/INBOX.mbox/Messages");
+        fs::create_dir_all(&dir).expect("mailbox");
+        let registry = test_registry();
+        let locator = EmlxLocator::new(&registry);
+        fs::write(dir.join("2.emlx"), "1\n\n").expect("write");
+        assert_eq!(
+            locator.locate_emlx(home.path(), "V10", "imap://account/INBOX", 2),
+            None
+        );
+        let url = "imap://ACCOUNT/INBOX";
+        let hints = ["2".to_string()];
+        assert_eq!(
+            locator.locate_emlx_with_hints(home.path(), "V10", url, 1, &hints, None),
+            None
+        );
+        assert_eq!(
+            locator.locate_emlx_quick_with_hints(
+                home.path(),
+                "V10",
+                url,
+                2,
+                &[],
+                Some("other@mail")
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn full_lookup_refreshes_missing_and_replaced_headers_after_sync() {
+        let home = TempDir::new().expect("home");
+        let dir = home.path().join("V10/a/INBOX.mbox/Messages");
+        fs::create_dir_all(&dir).expect("mailbox");
+        let registry = test_registry();
+        let locator = EmlxLocator::new(&registry);
+        let lookup = || {
+            locator.locate_emlx_with_hints(
+                home.path(),
+                "V10",
+                "imap://a/INBOX",
+                1,
+                &[],
+                Some("<one@mail>"),
+            )
+        };
+        assert_eq!(lookup(), None);
+        let first = dir.join("5.emlx");
+        let second = dir.join("6.emlx");
+        let message = "24\nMessage-ID: <one@mail>\n\n";
+        fs::write(&first, message).expect("new message");
+        assert_eq!(lookup().as_ref(), Some(&first));
+        fs::write(&first, "24\nMessage-ID: <two@mail>\n\n").expect("reuse");
+        fs::write(&second, message).expect("moved message");
+        assert_eq!(lookup(), Some(second));
+    }
+
+    #[test]
+    fn header_lookup_accepts_unbracketed_index_ids() {
+        let home = TempDir::new().expect("home");
+        let dir = home.path().join("V10/a/INBOX.mbox/Messages");
+        fs::create_dir_all(&dir).expect("mailbox");
+        let registry = test_registry();
+        let locator = EmlxLocator::new(&registry);
+        let path = dir.join("5.emlx");
+        fs::write(&path, "24\nMessage-ID: <one@mail>\n\n").expect("write");
+        let result = locator.locate_emlx_with_hints(
+            home.path(),
+            "V10",
+            "imap://a/INBOX",
+            1,
+            &[],
+            Some("one@mail"),
+        );
+        assert_eq!(result, Some(path));
+    }
+
+    #[test]
+    fn mailbox_lookup_excludes_nested_mailboxes_and_saved_attachments() {
+        let home = TempDir::new().expect("home");
+        let parent = home.path().join("V10/a/INBOX.mbox");
+        let registry = test_registry();
+        let locator = EmlxLocator::new(&registry);
+        for child in ["Other.mbox/Messages", "Attachments/8/1"] {
+            let dir = parent.join(child);
+            fs::create_dir_all(&dir).expect("mailbox");
+            fs::write(dir.join("1.emlx"), "24\nMessage-ID: <one@mail>\n\n").expect("write");
+            assert!(
+                locator
+                    .locate_emlx_quick(home.path(), "V10", "imap://a/INBOX", 1)
+                    .is_none()
+            );
+            assert!(
+                locator
+                    .locate_emlx(home.path(), "V10", "imap://a/INBOX", 1)
+                    .is_none()
+            );
+            fs::remove_dir_all(&dir).expect("remove fixture");
         }
     }
 
@@ -1232,7 +1392,8 @@ mod tests {
             "imap://../INBOX",
         ] {
             assert!(
-                candidate_mailbox_directories(temp_dir.path(), url).is_empty(),
+                candidate_mailbox_directories(temp_dir.path(), url, AccountLayout::Exact)
+                    .is_empty(),
                 "expected no candidates for invalid URL: {url}"
             );
         }
@@ -1244,8 +1405,11 @@ mod tests {
         fs::create_dir_all(temp_dir.path().join("account-a")).unwrap();
         fs::create_dir_all(temp_dir.path().join("other-account")).unwrap();
 
-        let candidates =
-            candidate_mailbox_directories(temp_dir.path(), "imap://account-a/Sent%20Items");
+        let candidates = candidate_mailbox_directories(
+            temp_dir.path(),
+            "imap://account-a/Sent%20Items",
+            AccountLayout::Exact,
+        );
         assert_eq!(
             candidates.first(),
             Some(&temp_dir.path().join("account-a").join("Sent Items.mbox"))

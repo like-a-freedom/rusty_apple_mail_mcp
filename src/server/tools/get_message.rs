@@ -147,7 +147,8 @@ pub fn get_message_with_conn(
         });
     };
     let path = (params.include_body || params.include_attachments_summary)
-        .then(|| locate_message_file(locator, config, &row));
+        .then(|| locate_message_file(locator, config, &row))
+        .transpose()?;
     let mut result = metadata(repo, row)?;
     if params.include_recipients {
         for (addr, kind) in repo.get_recipients(id)? {

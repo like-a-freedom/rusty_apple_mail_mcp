@@ -381,9 +381,10 @@ impl Hydration<'_> {
     }
 
     fn file_preview(&self, row: &MessageRow) -> Option<String> {
-        let path =
-            self.locator
-                .locate_row(self.config, row, crate::mail::locator::LookupMode::Quick)?;
+        let path = self
+            .locator
+            .locate_row(self.config, row, crate::mail::locator::LookupMode::Quick)
+            .ok()??;
         let parsed = parse_emlx_without_attachment_content(&path).ok()?;
         let body = parsed.body_text.or_else(|| {
             parsed

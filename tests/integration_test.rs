@@ -384,6 +384,7 @@ fn search_messages_falls_back_to_emlx_preview_when_database_summary_is_missing()
         concat!(
             "From: notifications@example.com\n",
             "To: bob@example.com\n",
+            "Message-ID: <msg2@mail>\n",
             "Subject: Budget Planning\n",
             "Content-Type: text/plain; charset=utf-8\n",
             "\n",
@@ -735,7 +736,6 @@ fn get_message_reads_body_from_nested_mailbox_uuid_data_layout() {
         ["ews://account-b/Inbox/Internal%20services/Confluence"],
     )
     .unwrap();
-    let (_temp_dir, config) = make_test_config();
     seed_emlx_in_nested_mailbox(
         &config,
         "account-b",
@@ -786,7 +786,6 @@ fn get_attachment_reads_attachment_from_nested_mailbox_uuid_data_layout() {
         rusqlite::params![1_i64, 2_i64, "agenda-1", "agenda.txt"],
     )
     .unwrap();
-    let (_temp_dir, config) = make_test_config();
     seed_emlx_in_nested_mailbox(
         &config,
         "account-b",
@@ -845,7 +844,6 @@ fn get_message_prefers_message_id_match_over_wrong_numeric_hint() {
         [99974],
     )
     .unwrap();
-    let (_temp_dir, config) = make_test_config();
 
     let messages_dir = config
         .mail_directory

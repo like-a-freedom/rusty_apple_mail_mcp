@@ -49,12 +49,11 @@ pub(crate) fn load_accessible_message(
 }
 
 /// Resolve the on-disk `.emlx` path for a message row using all known hints.
-#[must_use]
 pub(crate) fn locate_message_file(
     locator: &EmlxLocator<'_>,
     config: &MailConfig,
     row: &MessageRow,
-) -> Option<PathBuf> {
+) -> std::io::Result<Option<PathBuf>> {
     locator.locate_row(config, row, crate::mail::locator::LookupMode::Full)
 }
 
@@ -101,6 +100,25 @@ mod tests {
             },
         );
         repo
+    }
+
+    #[test]
+    fn scoped_lookup_never_borrows_a_prefixed_account_directory() {
+        let home = TempDir::new().expect("home");
+        let config = make_test_config(&home, Some(vec!["imap://user@test".into()]));
+        let repo = repo_with_message(Some("imap://user@test/INBOX".into()));
+        let row = load_accessible_message(&config, &repo, 1)
+            .expect("load")
+            .expect("allowed");
+        let dir = home.path().join("V10/IMAP-user@test/INBOX.mbox/Messages");
+        fs::create_dir_all(&dir).expect("mailbox");
+        fs::write(dir.join("1.emlx"), "24\nMessage-ID: <msg1@mail>\n\n").expect("write");
+        let registry = crate::mail::CacheRegistry::new();
+        let locator = EmlxLocator::new(&registry);
+        assert_eq!(
+            locate_message_file(&locator, &config, &row).expect("lookup"),
+            None
+        );
     }
 
     #[test]

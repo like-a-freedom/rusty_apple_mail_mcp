@@ -72,7 +72,9 @@ lookup ends with `has_more` false.
 ## 4. Read message windows
 
 `get-message` returns one message. Recipients come only when you ask for them.
-If a local file cannot be matched within the account, report the missing content.
+If a local file cannot be matched within the selected mailbox, report the missing content.
+Previews skip files with a missing or conflicting indexed Message-ID.
+After Mail finishes syncing, retry `get-message` to refresh the file lookup.
 A partial response without a continuation offset cannot be resumed.
 
 Continue only when `window.next_offset` is present. Pass it with the returned
