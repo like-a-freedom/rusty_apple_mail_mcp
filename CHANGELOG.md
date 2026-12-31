@@ -2,7 +2,7 @@
 
 All notable changes to this project are documented in this file.
 
-## Unreleased
+## [1.17.0] - 2026-12-31
 
 ### Security
 
@@ -24,6 +24,8 @@ All notable changes to this project are documented in this file.
 - Preserve HTML-only body provenance and detect changed content on continuation. Report extraction limitations independently of delivery. PowerPoint text follows presentation order within a 32 MiB XML budget.
 - Use the shared search implementation from CLI and MCP. Counted SQLite searches use a single read snapshot. Canonical filters work with incomplete account metadata.
 - Replace chrono and serde_yaml with time and serde-saphyr. Refresh the Rust lockfile and CI actions.
+
+[1.17.0]: https://github.com/like-a-freedom/rusty_apple_mail_mcp/compare/v1.16.0...v1.17.0
 
 ## [1.16.0] - 2026-12-06
 
