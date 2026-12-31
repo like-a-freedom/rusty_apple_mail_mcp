@@ -38,11 +38,25 @@ The current tool set is intentionally compact:
 
 ## Installation
 
-### Prerequisites
+### Homebrew on Apple Silicon
 
-- macOS
-- Apple Mail installed and synced at least once
-- Rust toolchain (`rustup`, `cargo`)
+Install the prebuilt macOS binary from the [Homebrew tap](https://github.com/like-a-freedom/homebrew-tap). You do not need Rust.
+
+```sh
+brew install like-a-freedom/tap/rusty-apple-mail-mcp
+rusty_apple_mail_mcp --version
+```
+
+To upgrade, run `brew update` and then `brew upgrade rusty-apple-mail-mcp`.
+If you also installed the app with Cargo, use the path printed below as your MCP client's command.
+
+```sh
+echo "$(brew --prefix rusty-apple-mail-mcp)/bin/rusty_apple_mail_mcp"
+```
+
+### Before reading mail
+
+Open Apple Mail on macOS and let it sync at least once.
 
 > **Note: macOS Full Disk Access required**
 >
@@ -58,14 +72,16 @@ The current tool set is intentionally compact:
 
 ### Build from source
 
+Install the Rust toolchain with `rustup` and run this command from the repository root.
+
 ```bash
-cargo build --release
+cargo build --release --locked
 ```
 
-### Install locally
+### Install with Cargo
 
 ```bash
-cargo install --path .
+cargo install --path . --locked
 ```
 
 This installs the binary under the name `rusty_apple_mail_mcp`.
