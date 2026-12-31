@@ -41,8 +41,7 @@ impl MailIndex {
         let repo = SqliteMailRepository {
             conn: Mutex::new(self.file.connect()?),
             file: None,
-            // The request reader shares the observed epoch with later requests.
-            epoch_offset: self.epoch_offset.clone(),
+            epoch_offset: self.epoch_offset,
         };
         let result = read(&repo);
         drop(repo);

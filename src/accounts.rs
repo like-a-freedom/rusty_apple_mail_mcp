@@ -483,10 +483,10 @@ mod tests {
         );
         conn.execute("UPDATE ZACCOUNT SET ZIDENTIFIER=NULL WHERE Z_PK=20", [])
             .expect("missing ID");
-        assert!(matches!(
+        std::assert_matches!(
             load_account_metadata_with_conn(&conn),
             Err(MailMcpError::Config(_))
-        ));
+        );
     }
 
     #[test]
@@ -497,11 +497,9 @@ mod tests {
         ] {
             let conn = make_accounts_db();
             conn.execute(statement, []).expect("conflict");
-            assert!(
-                matches!(
-                    load_account_metadata_with_conn(&conn),
-                    Err(MailMcpError::Config(_))
-                ),
+            std::assert_matches!(
+                load_account_metadata_with_conn(&conn),
+                Err(MailMcpError::Config(_)),
                 "{statement}"
             );
         }

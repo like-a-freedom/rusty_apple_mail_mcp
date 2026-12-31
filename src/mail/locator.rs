@@ -345,11 +345,15 @@ impl<'a> Lookup<'a> {
         dir: &Path,
         index: &mut MailboxIndex,
     ) -> std::io::Result<Option<LocatedMessage>> {
+        // The stem cache is only a fast hint. A complete copy may belong
+        // to an older message while the expected partial is still on disk.
         for id in &self.ids {
-            if let Some(path) = index.by_stem.get(id)
-                && let Some(found) = self.candidate(dir, path)?
-            {
-                return Ok(Some(found));
+            for path in &index.header_candidates {
+                if super::parser::emlx_message_storage_id(path) == Some(id.as_str())
+                    && let Some(found) = self.candidate(dir, path)?
+                {
+                    return Ok(Some(found));
+                }
             }
         }
         let Some(header) = self.header else {

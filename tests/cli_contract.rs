@@ -1568,12 +1568,17 @@ mod mcp_stdio {
 
     #[test]
     fn dates_recover_when_a_newer_sample_disambiguates_the_epoch() {
+        assert_date_recovery(1_104_537_600, "2005-01-01T00:00Z");
+        assert_date_recovery(694_224_000, "1992-01-01T00:00Z");
+    }
+
+    fn assert_date_recovery(timestamp: i64, expected: &str) {
         let mail = seed_mail();
         let writer = make_test_db(&mail.0.path().join("V10/MailData/Envelope Index"));
         writer
             .execute(
-                "UPDATE messages SET date_sent=1104537600, date_received=1104537600",
-                [],
+                "UPDATE messages SET date_sent=?1, date_received=?1",
+                [timestamp],
             )
             .expect("old mail");
         let mut server = Session::with_mail(mail);
@@ -1598,7 +1603,7 @@ mod mcp_stdio {
         );
         assert_eq!(
             detail["result"]["structuredContent"]["message"]["date_received"],
-            "2005-01-01T00:00Z"
+            expected
         );
     }
 

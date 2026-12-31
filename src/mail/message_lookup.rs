@@ -324,4 +324,36 @@ mod tests {
         assert_eq!(lookup(LookupMode::Quick).as_ref(), Some(&exact));
         assert_eq!(lookup(LookupMode::Full), Some(exact));
     }
+
+    #[test]
+    fn exact_partial_beats_global_hint_when_the_complete_file_conflicts() {
+        use crate::mail::locator::LookupMode;
+        let home = TempDir::new().expect("home");
+        let config = make_test_config(&home, None);
+        let row = repo_with_message(Some("imap://a/INBOX".into()))
+            .get_message(1)
+            .expect("row")
+            .expect("present");
+        let registry = crate::mail::CacheRegistry::new();
+        let locator = EmlxLocator::new(&registry);
+        let mailbox = home.path().join("V10/a/INBOX.mbox");
+        for folder in ["Messages", "UUID/Data/1/2/3/Messages"] {
+            let dir = mailbox.join(folder);
+            fs::create_dir_all(&dir).expect("create");
+            for (file, id) in [
+                ("1.emlx", "other"),
+                ("1.partial.emlx", "msg1"),
+                ("10.emlx", "msg1"),
+            ] {
+                let body = format!("Message-ID: <{id}@mail>\n\n{file}");
+                fs::write(dir.join(file), format!("{}\n{body}", body.len())).expect("write");
+            }
+            let found = locator
+                .locate_row(&config, &row, LookupMode::Full)
+                .expect("lookup")
+                .expect("file");
+            assert_eq!(found.path(), dir.join("1.partial.emlx"));
+            fs::remove_dir_all(dir).expect("reset");
+        }
+    }
 }

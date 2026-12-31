@@ -1,7 +1,5 @@
 //! Timestamp epoch detection helpers for Apple Mail `SQLite` data.
 
-use std::sync::{Arc, OnceLock};
-
 use rusqlite::Connection;
 use time::OffsetDateTime;
 
@@ -22,51 +20,43 @@ pub fn detect_epoch_offset_seconds(conn: &Connection) -> Result<i64, MailMcpErro
 }
 
 fn latest_timestamp(conn: &Connection) -> Result<Option<i64>, MailMcpError> {
-    let sample: Option<i64> = conn.query_row(
-        "SELECT MAX(COALESCE(date_received, date_sent)) FROM messages",
+    // Keep MAX(date_received) eligible for an index lookup. Sent dates only
+    // contribute for messages with no received date, as in COALESCE.
+    let (received, sent): (Option<i64>, Option<i64>) = conn.query_row(
+        "SELECT MAX(date_received),
+                (SELECT MAX(date_sent) FROM messages WHERE date_received IS NULL)
+         FROM messages",
         [],
-        |row| row.get(0),
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    Ok(sample)
+    Ok(received.max(sent))
 }
 
-/// Connections to the same index share a plausible date convention.
-/// An empty or undated index cannot establish Unix time.
-#[derive(Debug, Clone, Default)]
-pub(super) struct IndexEpoch {
-    stable: Arc<OnceLock<i64>>,
-    initial: i64,
-}
+/// An old Unix date can also represent a recent CoreData date. Keep the
+/// initial estimate for the public getter, and recheck ambiguous snapshots.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct IndexEpoch(Option<i64>);
 
 impl IndexEpoch {
     pub(super) fn detect(conn: &Connection) -> Result<Self, MailMcpError> {
-        let mut epoch = Self::default();
-        epoch.initial = epoch.observe(conn)?;
-        Ok(epoch)
+        Ok(Self(
+            latest_timestamp(conn)?.map(infer_epoch_offset_from_sample),
+        ))
     }
 
-    pub(super) fn cached(&self) -> Option<i64> {
-        self.stable.get().copied()
+    pub(super) fn cached(self) -> Option<i64> {
+        self.0.filter(|&offset| offset == 0)
     }
 
-    pub(super) fn estimate(&self) -> i64 {
-        self.cached().unwrap_or(self.initial)
+    pub(super) fn estimate(self) -> i64 {
+        self.0.unwrap_or_default()
     }
 
-    pub(super) fn observe(&self, conn: &Connection) -> Result<i64, MailMcpError> {
-        if let Some(offset) = self.cached() {
-            return Ok(offset);
+    pub(super) fn observe(self, conn: &Connection) -> Result<i64, MailMcpError> {
+        match self.cached() {
+            Some(offset) => Ok(offset),
+            None => detect_epoch_offset_seconds(conn),
         }
-        let Some(sample) = latest_timestamp(conn)? else {
-            return Ok(0);
-        };
-        let offset = infer_epoch_offset_from_sample(sample);
-        // Old Unix mail may initially look closer to a future CoreData date.
-        // Leave that inference provisional until newer mail has synced.
-        if sample.saturating_add(offset) > OffsetDateTime::now_utc().unix_timestamp() {
-            return Ok(offset);
-        }
-        Ok(*self.stable.get_or_init(|| offset))
     }
 }
 
@@ -97,5 +87,34 @@ fn infer_epoch_offset_from_sample(sample: i64) -> i64 {
                 0
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn epoch_sample_uses_sent_time_only_when_received_time_is_missing() {
+        let conn = Connection::open_in_memory().expect("index");
+        conn.execute_batch(
+            "CREATE TABLE messages(date_received INTEGER, date_sent INTEGER);
+             CREATE INDEX by_date ON messages(date_received);
+             INSERT INTO messages VALUES(NULL, NULL);",
+        )
+        .expect("schema");
+        assert_eq!(latest_timestamp(&conn).expect("undated"), None);
+        conn.execute("INSERT INTO messages VALUES(748051200,1726358400)", [])
+            .expect("received");
+        assert_eq!(
+            latest_timestamp(&conn).expect("received date"),
+            Some(748_051_200)
+        );
+        conn.execute("INSERT INTO messages VALUES(NULL,1609459200)", [])
+            .expect("sent only");
+        assert_eq!(
+            latest_timestamp(&conn).expect("fallback date"),
+            Some(1_609_459_200)
+        );
     }
 }
