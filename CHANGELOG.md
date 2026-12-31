@@ -6,6 +6,7 @@ All notable changes to this project are documented in this file.
 
 ### Security
 
+- Open the Mail and Accounts databases read-only with SQLite locking. Reject linked database and journal files and discard reads when the index changes identity. Release MCP database connections between tool calls.
 - Check account and mailbox provenance on every local message and preview lookup, including cached paths. Withhold conflicting or ambiguous external attachments.
 - Treat malformed configuration, unknown YAML keys and explicit empty account selectors as startup errors. Canonical account IDs are case-sensitive.
 

@@ -10,6 +10,7 @@ mod sqlite_repo;
 
 pub use accounts::{AccountRow, list_accounts, mailbox_account_id};
 pub use connection::open_readonly;
+pub(crate) use connection::with_readonly;
 pub use epoch::COREDATA_EPOCH_OFFSET;
 pub use epoch::detect_epoch_offset_seconds;
 pub use mailboxes::{count_messages_in_mailbox, list_mailboxes};
@@ -20,5 +21,5 @@ pub use messages::{
 #[cfg(test)]
 pub use repository::FakeMailRepository;
 pub use repository::{MailRepository, MessageMetadata, MessagePage, SearchParams};
-pub(crate) use sqlite_repo::MessageRead;
 pub use sqlite_repo::SqliteMailRepository;
+pub(crate) use sqlite_repo::{MailIndex, MessageRead};

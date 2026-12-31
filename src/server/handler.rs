@@ -1,7 +1,7 @@
 //! MCP Server handler implementation with typed tool schemas and routing helpers.
 
 use crate::config::{MailConfig, validate_config};
-use crate::db::{MailRepository, SqliteMailRepository};
+use crate::db::MailIndex;
 use crate::error::MailMcpError;
 use crate::mail::{CacheRegistry, EmlxLocator};
 use crate::server::tools::{
@@ -63,7 +63,7 @@ impl CallLimits {
 #[derive(Clone)]
 pub struct MailMcpServer {
     config: Arc<MailConfig>,
-    repo: Arc<dyn MailRepository>,
+    index: Arc<MailIndex>,
     registry: Arc<CacheRegistry>,
     limits: Arc<CallLimits>,
 }
@@ -94,10 +94,10 @@ impl MailMcpServer {
             );
         }
         validate_config(&config)?;
-        let repo = Arc::new(SqliteMailRepository::new(&db_path)?);
+        let index = Arc::new(MailIndex::new(&db_path)?);
         Ok(Self {
             config: Arc::new(config),
-            repo,
+            index,
             registry: Arc::new(CacheRegistry::new()),
             limits: Arc::default(),
         })
@@ -210,7 +210,7 @@ impl MailMcpServer {
         arguments: Map<String, Value>,
     ) -> Result<CallToolResult, McpError> {
         let permit = self.limits.acquire(Instant::now())?;
-        let repo = Arc::clone(&self.repo);
+        let index = Arc::clone(&self.index);
         let config = Arc::clone(&self.config);
         let registry = Arc::clone(&self.registry);
         let name = name.to_owned();
@@ -218,20 +218,19 @@ impl MailMcpServer {
             // A cancelled request must occupy its slot until the blocking work finishes.
             let _permit = permit;
             let locator = EmlxLocator::new(&registry);
-            let repo = repo.as_ref();
             match name.as_str() {
                 "search_messages" => Self::call_typed_tool(arguments, |p| {
-                    tool_search_messages(&config, repo, &locator, p)
+                    index.with_reader(|repo| tool_search_messages(&config, repo, &locator, p))
                 }),
                 "get_message" => Self::call_typed_tool(arguments, |p| {
-                    tool_get_message(&config, repo, &locator, p)
+                    index.with_reader(|repo| tool_get_message(&config, repo, &locator, p))
                 }),
                 "get_attachment_content" => Self::call_typed_tool(arguments, |p| {
-                    tool_get_attachment(&config, repo, &locator, p)
+                    index.with_reader(|repo| tool_get_attachment(&config, repo, &locator, p))
                 }),
-                "list_accounts" => {
-                    Self::call_typed_tool(arguments, |p| tool_list_accounts(&config, repo, p))
-                }
+                "list_accounts" => Self::call_typed_tool(arguments, |p| {
+                    index.with_reader(|repo| tool_list_accounts(&config, repo, p))
+                }),
                 _ => Err(McpError::invalid_request("Unknown tool method", None)),
             }
         })
@@ -419,6 +418,55 @@ mod tests {
         let config = MailConfig::new(mail_directory, mail_version, None, HashMap::new(), None)
             .expect("config");
         (temp_dir, config)
+    }
+
+    #[tokio::test]
+    async fn idle_mcp_session_never_pins_the_wal() {
+        let (_home, config) = create_temp_config();
+        let writer = rusqlite::Connection::open(config.envelope_db_path()).expect("writer");
+        writer.busy_timeout(Duration::ZERO).expect("no wait");
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode=WAL; INSERT INTO mailboxes VALUES(1,'imap://test/Inbox')",
+            )
+            .expect("seed WAL");
+        let server = MailMcpServer::new(config).expect("reader");
+        for count in 1..=2 {
+            writer
+                .execute("INSERT INTO messages(mailbox) VALUES(1)", [])
+                .expect("commit");
+            let result = server
+                .call_tool_by_name("list_accounts", Map::new())
+                .await
+                .expect("inventory");
+            let response = serde_json::to_value(result).expect("tool result");
+            assert_ne!(response["isError"], true);
+            assert_eq!(
+                response["structuredContent"]["accounts"][0]["message_count"],
+                count
+            );
+            writer
+                .execute_batch("PRAGMA journal_mode=DELETE")
+                .expect("idle session released WAL");
+            writer
+                .execute_batch("PRAGMA journal_mode=WAL")
+                .expect("wal");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mcp_requires_a_fresh_session_after_index_replacement() {
+        let (_home, config) = create_temp_config();
+        let db_path = config.envelope_db_path();
+        let (_replacement, other) = create_temp_config();
+        let server = MailMcpServer::new(config).expect("reader");
+        std::fs::rename(other.envelope_db_path(), &db_path).expect("replace");
+        let error = server
+            .call_tool_by_name("list_accounts", Map::new())
+            .await
+            .expect_err("replaced index");
+        assert!(error.message.contains("replaced"), "{error}");
     }
 
     #[test]

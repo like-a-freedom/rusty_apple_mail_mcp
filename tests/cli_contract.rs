@@ -1754,3 +1754,161 @@ fn version_cannot_escape_the_configured_mail_directory() {
         assert!(String::from_utf8_lossy(&out.stderr).contains("config_error"));
     }
 }
+
+fn isolated_inventory(config: &MailConfig) -> std::process::Output {
+    cli()
+        .env_clear()
+        .env("HOME", &config.mail_directory)
+        .arg("--mail-directory")
+        .arg(&config.mail_directory)
+        .args([
+            "--mail-version",
+            &config.mail_version,
+            "list-accounts",
+            "--include-mailboxes",
+        ])
+        .output()
+        .expect("run inventory")
+}
+
+fn assert_inventory_count(config: &MailConfig, expected: i64) {
+    let output = isolated_inventory(config);
+    assert!(output.status.success(), "{output:?}");
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).expect("inventory");
+    let account = result["accounts"]
+        .as_array()
+        .expect("accounts")
+        .iter()
+        .find(|a| a["account_id"] == "imap://account-a")
+        .expect("account");
+    assert_eq!(account["message_count"], expected);
+    assert_eq!(account["mailboxes"][0]["message_count"], expected);
+}
+
+fn assert_healthy_index(writer: &rusqlite::Connection) {
+    let integrity: String = writer
+        .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+        .expect("integrity");
+    assert_eq!(integrity, "ok");
+    let violations: i64 = writer
+        .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |row| {
+            row.get(0)
+        })
+        .expect("foreign keys");
+    assert_eq!(violations, 0);
+}
+
+#[test]
+fn cli_observes_only_committed_mail_across_rollback_and_wal() {
+    for mode in ["DELETE", "WAL"] {
+        let (_home, config) = make_test_config();
+        let writer = make_test_db(&config.envelope_db_path());
+        writer
+            .pragma_update(None, "journal_mode", mode)
+            .expect("mode");
+        writer.execute_batch("PRAGMA wal_autocheckpoint=0; BEGIN IMMEDIATE; UPDATE messages SET mailbox=2 WHERE ROWID=1").expect("pending move");
+        assert_inventory_count(&config, 1);
+        writer.execute_batch("ROLLBACK").expect("rollback");
+        assert_inventory_count(&config, 1);
+        writer
+            .execute_batch("BEGIN IMMEDIATE; UPDATE messages SET mailbox=2 WHERE ROWID=1; COMMIT")
+            .expect("move");
+        assert_inventory_count(&config, 0);
+        let current: String = writer
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .expect("journal");
+        assert!(current.eq_ignore_ascii_case(mode));
+        assert_healthy_index(&writer);
+    }
+}
+
+#[test]
+fn cli_leaves_an_exclusive_writer_untouched_and_recovers_after_release() {
+    let (_home, config) = make_test_config();
+    let writer = make_test_db(&config.envelope_db_path());
+    writer.execute_batch("PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE; UPDATE messages SET mailbox=2 WHERE ROWID=1").expect("exclusive write");
+    let output = isolated_inventory(&config);
+    assert_eq!(output.status.code(), Some(4), "{output:?}");
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8(output.stderr).expect("stderr");
+    let error: serde_json::Value =
+        serde_json::from_str(stderr.lines().last().expect("error")).expect("json");
+    assert_eq!(error["error_kind"], "database_locked");
+    writer
+        .execute_batch("COMMIT")
+        .expect("still owns the transaction");
+    assert_inventory_count(&config, 0);
+    assert_healthy_index(&writer);
+}
+
+#[test]
+fn cli_does_not_change_checkpointed_database_bytes() {
+    for mode in ["WAL", "DELETE"] {
+        let (_home, config) = make_test_config();
+        let path = config.envelope_db_path();
+        let writer = make_test_db(&path);
+        writer
+            .pragma_update(None, "journal_mode", mode)
+            .expect("journal");
+        drop(writer);
+        // Compare only with all connections closed, never bypass SQLite locking.
+        let before = std::fs::read(&path).expect("original");
+        assert_inventory_count(&config, 1);
+        assert!(before == std::fs::read(&path).expect("after read"));
+    }
+}
+
+fn leave_interrupted_transaction() -> ! {
+    // Create an isolated index from scratch, never open an existing Mail store.
+    std::fs::create_dir("V10").expect("new test directory");
+    std::fs::create_dir("V10/MailData").expect("data directory");
+    let writer = make_test_db(std::path::Path::new("V10/MailData/Envelope Index"));
+    writer
+        .execute_batch(
+            "PRAGMA journal_mode=DELETE;
+         PRAGMA synchronous=FULL;
+         PRAGMA cache_size=3;
+         CREATE TABLE spill(data BLOB);
+         BEGIN IMMEDIATE;
+         UPDATE messages SET mailbox=2 WHERE ROWID=1;
+         INSERT INTO spill VALUES(zeroblob(524288));",
+        )
+        .expect("spill uncommitted pages to disk");
+    // Simulate process death before SQLite can roll back on close.
+    std::process::exit(42);
+}
+
+#[test]
+fn cli_leaves_crash_recovery_to_the_writer() {
+    const CHILD: &str = "MAIL_TEST_NEW_INTERRUPTED_INDEX";
+    if std::env::var_os(CHILD).is_some() {
+        leave_interrupted_transaction();
+    }
+    let home = TempDir::new().expect("home");
+    let child = Command::new(std::env::current_exe().expect("binary"))
+        .args(["--exact", "cli_leaves_crash_recovery_to_the_writer"])
+        .env_clear()
+        .env(CHILD, "1")
+        .current_dir(home.path())
+        .output()
+        .expect("simulate crash");
+    assert_eq!(child.status.code(), Some(42), "{child:?}");
+    let config = MailConfig::new(
+        home.path().to_owned(),
+        "V10".into(),
+        None,
+        Default::default(),
+        None,
+    )
+    .expect("config");
+    let db = config.envelope_db_path();
+    let journal = db.with_file_name("Envelope Index-journal");
+    let original_db = std::fs::read(&db).expect("db");
+    let original_journal = std::fs::read(&journal).expect("hot journal");
+    assert!(!isolated_inventory(&config).status.success());
+    assert!(std::fs::read(&db).expect("db") == original_db);
+    assert!(std::fs::read(journal).expect("hot journal") == original_journal);
+    let writer = make_test_db(&db);
+    assert_healthy_index(&writer);
+    assert_inventory_count(&config, 1);
+}

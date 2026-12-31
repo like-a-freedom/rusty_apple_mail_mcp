@@ -3,7 +3,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{Connection, params};
 
 use crate::error::MailMcpError;
 
@@ -38,11 +38,7 @@ pub fn default_accounts_db_path() -> Option<PathBuf> {
 pub fn load_account_metadata(
     accounts_db_path: &Path,
 ) -> Result<HashMap<String, AccountMetadata>, MailMcpError> {
-    let conn = Connection::open_with_flags(
-        accounts_db_path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
-    load_account_metadata_with_conn(&conn)
+    crate::db::with_readonly(accounts_db_path, load_account_metadata_with_conn)
 }
 
 /// Load Mail account metadata from an already-open Accounts database connection.

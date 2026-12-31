@@ -1,6 +1,11 @@
 use crate::error::MailMcpError;
+use rusqlite::config::DbConfig;
+use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::{Connection, OpenFlags};
-use std::path::Path;
+use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// Determine whether a SQLite error indicates a locked/busy database.
@@ -21,60 +26,171 @@ impl From<rusqlite::Error> for MailMcpError {
     }
 }
 
-/// Open the Envelope Index database in read-only mode.
+/// Open a local database for read queries with normal SQLite locking.
 ///
-/// Uses native filesystem paths and explicit read-only flags.
-/// The connection stays read-only, but it must still observe the active `WAL`
-/// so newly indexed Mail messages remain visible before checkpointing.
-///
-/// Retries up to 3 times with exponential backoff when the database is locked
-/// by Apple Mail. Other open failures retain their native SQLite error.
+/// Committed WAL frames remain visible. SQLite can maintain its own WAL
+/// coordination files. The application never checkpoints or repairs Mail.
 ///
 /// # Errors
 ///
-/// Returns [`MailMcpError::DatabaseNotFound`] if the database file doesn't exist.
-/// Returns [`MailMcpError::DatabaseLocked`] if the database is locked by Apple Mail.
-/// Returns [`MailMcpError::Sqlite`] for other `SQLite` errors.
+/// Fails on missing files, unsafe aliases, lock contention or SQLite errors.
 pub fn open_readonly(path: impl AsRef<Path>) -> Result<Connection, MailMcpError> {
-    let path = path.as_ref();
-    if !path.exists() {
-        return Err(MailMcpError::DatabaseNotFound {
-            path: path.to_owned(),
-        });
+    DatabaseFile::open(path.as_ref()).map(|(_, conn)| conn)
+}
+
+pub(crate) fn with_readonly<T>(
+    path: &Path,
+    read: impl FnOnce(&Connection) -> Result<T, MailMcpError>,
+) -> Result<T, MailMcpError> {
+    let (file, conn) = DatabaseFile::open(path)?;
+    let result = read(&conn)?;
+    file.verify()?;
+    Ok(result)
+}
+
+#[derive(Debug)]
+pub(super) struct DatabaseFile {
+    path: PathBuf,
+    target: PathBuf,
+    identity: Option<(u64, u64)>,
+}
+
+impl DatabaseFile {
+    pub(super) fn open(path: &Path) -> Result<(Self, Connection), MailMcpError> {
+        let path = std::path::absolute(path)?;
+        let identity = file_identity(&checked_metadata(&path)?);
+        // Resolve system directory aliases such as /var on macOS only once.
+        // Never follow a symlink in the database filename.
+        let mut target = path.parent().ok_or_else(unsafe_path)?.canonicalize()?;
+        target.push(path.file_name().ok_or_else(unsafe_path)?);
+        let file = Self {
+            identity,
+            path,
+            target,
+        };
+        let conn = file.connect()?;
+        Ok((file, conn))
     }
 
-    const MAX_RETRIES: u32 = 3;
-    for attempt in 0..MAX_RETRIES {
-        match Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        ) {
-            Ok(conn) => return Ok(conn),
-            Err(e) => {
-                if is_locked_error(&e) && attempt + 1 < MAX_RETRIES {
-                    let delay = Duration::from_millis(100 * 2u64.pow(attempt));
-                    std::thread::sleep(delay);
-                    continue;
-                }
-                if is_locked_error(&e) {
-                    let msg = format!(
-                        "Database is locked by Apple Mail after {MAX_RETRIES} retries. \
-                         Close Apple Mail or wait for it to finish indexing."
-                    );
-                    return Err(MailMcpError::DatabaseLocked(msg));
-                }
-                return Err(MailMcpError::Sqlite(e));
-            }
+    pub(super) fn connect(&self) -> Result<Connection, MailMcpError> {
+        self.verify()?;
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_PRIVATE_CACHE
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+        let mut conn = Connection::open_with_flags(&self.target, flags)?;
+        self.verify()?;
+        if !conn.is_readonly("main")? {
+            return Err(unsafe_path());
+        }
+        conn.busy_timeout(Duration::from_millis(500))?;
+        restrict_sql(&mut conn)?;
+        Ok(conn)
+    }
+
+    pub(super) fn verify(&self) -> Result<(), MailMcpError> {
+        let current = file_identity(&checked_metadata(&self.target)?);
+        let same_path = self.path == self.target
+            || file_identity(&self.path.symlink_metadata()?) == self.identity;
+        (same_path && current == self.identity).ok_or_else(|| {
+            MailMcpError::Config(
+                "The database was replaced. Restart the Mail reader after synchronization.".into(),
+            )
+        })
+    }
+}
+
+#[cfg(unix)]
+fn file_identity(metadata: &fs::Metadata) -> Option<(u64, u64)> {
+    Some((metadata.dev(), metadata.ino()))
+}
+
+#[cfg(not(unix))]
+fn file_identity(_: &fs::Metadata) -> Option<(u64, u64)> {
+    None
+}
+
+fn unsafe_path() -> MailMcpError {
+    MailMcpError::Config(
+        "SQLite requires regular database and journal files without symbolic or hard links.".into(),
+    )
+}
+
+// Use stat only. Closing a separate descriptor for an active SQLite file
+// can release other connections' POSIX locks in this process.
+fn checked_metadata(path: &Path) -> Result<fs::Metadata, MailMcpError> {
+    let metadata = match path.symlink_metadata() {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(MailMcpError::DatabaseNotFound {
+                path: path.to_owned(),
+            });
+        }
+        result => result?,
+    };
+    check_regular(&metadata)?;
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut sidecar = path.as_os_str().to_owned();
+        sidecar.push(suffix);
+        match fs::symlink_metadata(sidecar) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            result => check_regular(&result?)?,
         }
     }
+    Ok(metadata)
+}
 
-    unreachable!("retry loop always returns via early return or Err");
+fn check_regular(metadata: &fs::Metadata) -> Result<(), MailMcpError> {
+    #[cfg(unix)]
+    if metadata.nlink() != 1 {
+        return Err(unsafe_path());
+    }
+    if !metadata.is_file() {
+        return Err(unsafe_path());
+    }
+    Ok(())
+}
+
+pub(super) fn restrict_sql(conn: &mut Connection) -> rusqlite::Result<()> {
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)?;
+    conn.pragma_update(None, "query_only", true)?;
+    conn.pragma_update(None, "read_uncommitted", false)?;
+    conn.authorizer(Some(authorize_read))
+}
+
+// query_only alone still permits checkpointing and connection changes.
+fn authorize_read(ctx: AuthContext<'_>) -> Authorization {
+    match ctx.action {
+        AuthAction::Read { .. }
+        | AuthAction::Select
+        | AuthAction::Function { .. }
+        | AuthAction::Recursive
+        | AuthAction::Transaction { .. }
+        | AuthAction::Savepoint { .. } => Authorization::Allow,
+        AuthAction::Pragma {
+            pragma_name,
+            pragma_value: None,
+        } if matches!(
+            pragma_name.to_ascii_lowercase().as_str(),
+            "query_only"
+                | "read_uncommitted"
+                | "journal_mode"
+                | "schema_version"
+                | "data_version"
+                | "integrity_check"
+                | "quick_check"
+                | "user_version"
+        ) =>
+        {
+            Authorization::Allow
+        }
+        _ => Authorization::Deny,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
     use tempfile::TempDir;
 
     #[test]
@@ -126,35 +242,26 @@ mod tests {
     }
 
     #[test]
-    fn open_empty_file_returns_error() {
-        let temp_dir = TempDir::new().expect("temp dir");
-        let db_path = temp_dir.path().join("empty.db");
-
-        // Create an empty file (not a valid SQLite database)
-        fs::write(&db_path, b"").expect("write empty file");
-
-        // Remove the file so the test returns DatabaseNotFound
-        drop(fs::remove_file(&db_path));
-
-        let result = open_readonly(&db_path);
-        // Should return DatabaseNotFound error
-        std::assert_matches!(result, Err(MailMcpError::DatabaseNotFound { .. }));
+    fn missing_index_is_never_created() {
+        let home = TempDir::new().expect("home");
+        let path = home.path().join("Envelope Index");
+        std::assert_matches!(
+            open_readonly(&path),
+            Err(MailMcpError::DatabaseNotFound { .. })
+        );
+        assert!(!path.try_exists().expect("check absence"));
     }
 
     #[test]
-    fn open_corrupted_file_returns_sqlite_error() {
-        let temp_dir = TempDir::new().expect("temp dir");
-        let db_path = temp_dir.path().join("corrupted.db");
-
-        // Write invalid SQLite data but keep the file
-        fs::write(&db_path, b"not a sqlite database at all").expect("write corrupted");
-
-        let result = open_readonly(&db_path);
-        // File exists so should NOT get DatabaseNotFound
-        assert!(
-            !matches!(result, Err(MailMcpError::DatabaseNotFound { .. })),
-            "File exists, should not get DatabaseNotFound"
-        );
+    fn empty_or_corrupt_index_is_never_initialized_or_repaired() {
+        let home = TempDir::new().expect("home");
+        let path = home.path().join("Envelope Index");
+        for contents in ["", "not a sqlite database at all"] {
+            fs::write(&path, contents).expect("invalid index");
+            let repo = crate::db::SqliteMailRepository::new(&path);
+            std::assert_matches!(repo, Err(MailMcpError::Sqlite(_)));
+            assert_eq!(fs::read(&path).expect("unchanged"), contents.as_bytes());
+        }
     }
 
     #[test]
@@ -164,8 +271,7 @@ mod tests {
         fs::create_dir(&dir_path).expect("create dir");
 
         let result = open_readonly(&dir_path);
-        // Should return Sqlite error since directory is not a file
-        std::assert_matches!(result, Err(MailMcpError::Sqlite(_)));
+        std::assert_matches!(result, Err(MailMcpError::Config(_)));
     }
 
     #[test]
@@ -310,26 +416,53 @@ mod tests {
     }
 
     #[test]
-    fn open_readonly_retries_on_locked() {
-        use std::time::Instant;
+    fn reader_rejects_sql_that_changes_connection_or_database_state() {
+        let home = TempDir::new().expect("home");
+        let path = home.path().join("db");
+        Connection::open(&path)
+            .expect("create")
+            .execute_batch("CREATE TABLE t(x)")
+            .expect("seed");
+        let reader = open_readonly(&path).expect("reader");
+        assert!(reader.is_readonly("main").expect("mode"));
+        for sql in [
+            "PRAGMA query_only=OFF",
+            "PRAGMA journal_mode=OFF",
+            "PRAGMA wal_checkpoint(TRUNCATE)",
+            "PRAGMA locking_mode=EXCLUSIVE",
+            "ATTACH ':memory:' AS other",
+            "CREATE TEMP TABLE scratch(x)",
+            "DELETE FROM t",
+        ] {
+            assert!(reader.execute_batch(sql).is_err(), "{sql}");
+        }
+        let query_only: bool = reader
+            .query_row("PRAGMA query_only", [], |row| row.get(0))
+            .expect("mode");
+        assert!(query_only);
+    }
 
-        let temp_dir = TempDir::new().expect("temp dir");
-        let db_path = temp_dir.path().join("lock.db");
-
-        let conn = Connection::open(&db_path).expect("create db");
-        conn.execute("CREATE TABLE test (id INTEGER)", [])
-            .expect("create table");
-        drop(conn);
-
-        let started = Instant::now();
-        let result = open_readonly(&db_path);
-        let elapsed = started.elapsed();
-
-        assert!(result.is_ok());
-        // First attempt should succeed immediately (no contention) — < 50ms
-        assert!(
-            elapsed < Duration::from_millis(50),
-            "should succeed without delay when no lock, took {elapsed:?}"
-        );
+    #[cfg(unix)]
+    #[test]
+    fn database_and_journal_aliases_are_rejected_before_use() {
+        let home = TempDir::new().expect("home");
+        let path = home.path().join("db");
+        Connection::open(&path)
+            .expect("create")
+            .execute_batch("CREATE TABLE t(x)")
+            .expect("seed");
+        let alias = home.path().join("alias");
+        std::os::unix::fs::symlink(&path, &alias).expect("alias");
+        assert!(open_readonly(&alias).is_err());
+        fs::remove_file(&alias).expect("unlink");
+        fs::hard_link(&path, &alias).expect("hard link");
+        assert!(open_readonly(&path).is_err());
+        fs::remove_file(alias).expect("unlink");
+        for name in ["db-wal", "db-shm", "db-journal"] {
+            let sidecar = home.path().join(name);
+            std::os::unix::fs::symlink(&path, &sidecar).expect("alias");
+            assert!(open_readonly(&path).is_err(), "{name}");
+            fs::remove_file(sidecar).expect("unlink");
+        }
     }
 }

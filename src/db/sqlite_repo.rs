@@ -1,7 +1,7 @@
 //! SQLite implementation of the MailRepository trait.
 
 use crate::db::accounts::{AccountListing, AccountRow};
-use crate::db::connection::open_readonly;
+use crate::db::connection::{DatabaseFile, restrict_sql};
 use crate::db::epoch::detect_epoch_offset_seconds;
 use crate::db::mailboxes::{count_messages_in_mailbox, list_mailboxes};
 use crate::db::messages::{
@@ -14,7 +14,41 @@ use rusqlite::Connection;
 use std::any::Any;
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
+
+/// Keep the index identity and epoch between calls, without retaining WAL locks.
+pub(crate) struct MailIndex {
+    file: DatabaseFile,
+    epoch_offset: i64,
+}
+
+impl MailIndex {
+    pub(crate) fn new(path: &Path) -> Result<Self, MailMcpError> {
+        Self::open(path).map(|(index, _)| index)
+    }
+
+    fn open(path: &Path) -> Result<(Self, Connection), MailMcpError> {
+        let (file, conn) = DatabaseFile::open(path)?;
+        let epoch_offset = detect_epoch_offset_seconds(&conn)?;
+        file.verify()?;
+        Ok((Self { file, epoch_offset }, conn))
+    }
+
+    pub(crate) fn with_reader<T>(
+        &self,
+        read: impl FnOnce(&dyn MailRepository) -> Result<T, MailMcpError>,
+    ) -> Result<T, MailMcpError> {
+        let repo = SqliteMailRepository {
+            conn: Mutex::new(self.file.connect()?),
+            file: None,
+            epoch_offset: self.epoch_offset,
+        };
+        let result = read(&repo);
+        drop(repo);
+        self.file.verify()?;
+        result
+    }
+}
 
 /// SQLite-backed mail repository.
 ///
@@ -22,34 +56,61 @@ use std::sync::{Arc, Mutex};
 /// is not thread-safe for shared access.
 #[derive(Debug)]
 pub struct SqliteMailRepository {
-    conn: Arc<Mutex<Connection>>,
+    conn: Mutex<Connection>,
+    file: Option<DatabaseFile>,
     epoch_offset: i64,
 }
 
 impl SqliteMailRepository {
-    /// Create a new repository from a database path.
+    /// Open a read-only repository that keeps its connection until dropped.
+    ///
+    /// # Errors
+    ///
+    /// Fails if SQLite cannot open the index safely or read message dates.
     pub fn new(db_path: impl AsRef<Path>) -> Result<Self, MailMcpError> {
-        let conn = open_readonly(db_path)?;
+        let (index, conn) = MailIndex::open(db_path.as_ref())?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+            file: Some(index.file),
+            epoch_offset: index.epoch_offset,
+        })
+    }
+
+    /// Apply the read policy to a caller-managed connection, e.g. an in-memory fixture.
+    ///
+    /// # Errors
+    ///
+    /// Fails if SQLite cannot apply the policy or read message dates.
+    pub fn from_connection(mut conn: Connection) -> Result<Self, MailMcpError> {
+        restrict_sql(&mut conn)?;
         let epoch_offset = detect_epoch_offset_seconds(&conn)?;
         Ok(Self {
-            conn: Arc::new(Mutex::new(conn)),
+            conn: Mutex::new(conn),
+            file: None,
             epoch_offset,
         })
     }
 
-    /// Create a new repository from an existing connection (useful for tests).
-    pub fn from_connection(conn: Connection) -> Result<Self, MailMcpError> {
-        let epoch_offset = detect_epoch_offset_seconds(&conn)?;
-        Ok(Self {
-            conn: Arc::new(Mutex::new(conn)),
-            epoch_offset,
-        })
-    }
-
-    fn lock_connection(&self) -> Result<std::sync::MutexGuard<'_, Connection>, MailMcpError> {
-        self.conn
+    fn read<T>(
+        &self,
+        query: impl FnOnce(&mut Connection) -> Result<T, MailMcpError>,
+    ) -> Result<T, MailMcpError> {
+        let mut conn = self
+            .conn
             .lock()
-            .map_err(|_| MailMcpError::Config("SQLite connection lock was poisoned".to_string()))
+            .map_err(|_| MailMcpError::Config("SQLite connection lock was poisoned".to_string()))?;
+        let Some(file) = &self.file else {
+            return query(&mut conn);
+        };
+        if conn.path() == Some("") {
+            return Err(MailMcpError::Config(
+                "Index reader is closed. Restart the Mail reader.".into(),
+            ));
+        }
+        verify_reader(file, &mut conn)?;
+        let result = query(&mut conn);
+        verify_reader(file, &mut conn)?;
+        result
     }
 
     /// Get the detected epoch offset.
@@ -63,6 +124,17 @@ impl SqliteMailRepository {
     }
 }
 
+fn verify_reader(file: &DatabaseFile, conn: &mut Connection) -> Result<(), MailMcpError> {
+    if let Err(error) = file.verify() {
+        // The public conn() API requires a Connection even after detaching
+        // the stale file. Leave an isolated, query-only in-memory handle.
+        *conn = Connection::open_in_memory()?;
+        restrict_sql(conn)?;
+        return Err(error);
+    }
+    Ok(())
+}
+
 impl MailRepository for SqliteMailRepository {
     fn search_messages(&self, params: SearchParams) -> Result<Vec<MessageRow>, MailMcpError> {
         self.search_messages_matching(params, None)
@@ -74,8 +146,7 @@ impl MailRepository for SqliteMailRepository {
         subject: Option<&SubjectCriterion>,
     ) -> Result<Vec<MessageRow>, MailMcpError> {
         let (criterion, filters) = resolve_criterion(&params, subject);
-        let conn = self.lock_connection()?;
-        search_messages_by_criterion(&conn, criterion.as_ref(), &filters)
+        self.read(|conn| search_messages_by_criterion(conn, criterion.as_ref(), &filters))
     }
 
     fn search_messages_page(
@@ -85,9 +156,9 @@ impl MailRepository for SqliteMailRepository {
         include_total: bool,
     ) -> Result<MessagePage, MailMcpError> {
         let (criterion, filters) = resolve_criterion(&params, subject);
-        let mut conn = self.lock_connection()?;
-        let (rows, total_matches) =
-            search_page_by_criterion(&mut conn, criterion.as_ref(), &filters, include_total)?;
+        let (rows, total_matches) = self.read(|conn| {
+            search_page_by_criterion(conn, criterion.as_ref(), &filters, include_total)
+        })?;
         Ok(MessagePage {
             rows,
             total_matches,
@@ -100,33 +171,27 @@ impl MailRepository for SqliteMailRepository {
         subject: Option<&SubjectCriterion>,
     ) -> Result<u64, MailMcpError> {
         let (criterion, filters) = resolve_criterion(params, subject);
-        let conn = self.lock_connection()?;
-        count_messages_by_criterion(&conn, criterion.as_ref(), &filters)
+        self.read(|conn| count_messages_by_criterion(conn, criterion.as_ref(), &filters))
     }
 
     fn get_message(&self, id: i64) -> Result<Option<MessageRow>, MailMcpError> {
-        let conn = self.lock_connection()?;
-        get_message_by_id(&conn, id)
+        self.read(|conn| get_message_by_id(conn, id))
     }
 
     fn get_recipients(&self, message_id: i64) -> Result<Vec<(String, i32)>, MailMcpError> {
-        let conn = self.lock_connection()?;
-        get_recipients(&conn, message_id)
+        self.read(|conn| get_recipients(conn, message_id))
     }
 
     fn list_mailboxes(&self) -> Result<Vec<(i64, String)>, MailMcpError> {
-        let conn = self.lock_connection()?;
-        list_mailboxes(&conn)
+        self.read(|conn| list_mailboxes(conn))
     }
 
     fn list_accounts(&self) -> Result<Vec<AccountRow>, MailMcpError> {
-        let conn = self.lock_connection()?;
-        crate::db::accounts::list_accounts(&conn)
+        self.read(|conn| crate::db::accounts::list_accounts(conn))
     }
 
     fn count_messages_in_mailbox(&self, mailbox_id: i64) -> Result<i64, MailMcpError> {
-        let conn = self.lock_connection()?;
-        count_messages_in_mailbox(&conn, mailbox_id)
+        self.read(|conn| count_messages_in_mailbox(conn, mailbox_id))
     }
 
     fn detect_epoch_offset(&self) -> Result<i64, MailMcpError> {
@@ -134,16 +199,14 @@ impl MailRepository for SqliteMailRepository {
     }
 
     fn address_exists(&self, address: &str) -> Result<bool, MailMcpError> {
-        let conn = self.lock_connection()?;
-        crate::db::messages::address_exists(&conn, address)
+        self.read(|conn| crate::db::messages::address_exists(conn, address))
     }
 
     fn get_message_metadata(
         &self,
         message_ids: &[i64],
     ) -> Result<HashMap<i64, MessageMetadata>, MailMcpError> {
-        let conn = self.lock_connection()?;
-        query_metadata(&conn, message_ids)
+        self.read(|conn| query_metadata(conn, message_ids))
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -217,8 +280,8 @@ impl dyn MailRepository + '_ {
         allowed: impl Fn(&str) -> bool,
     ) -> Result<Vec<AccountListing>, MailMcpError> {
         if let Some(sqlite) = self.sqlite_adapter() {
-            let conn = sqlite.lock_connection()?;
-            return Ok(super::accounts::account_inventory(&conn)?
+            return Ok(sqlite
+                .read(|conn| super::accounts::account_inventory(conn))?
                 .into_values()
                 .filter(|listing| allowed(&listing.account.account_id))
                 .collect());
@@ -265,20 +328,21 @@ impl dyn MailRepository + '_ {
             return SearchRead::hydrate(page, visible, |ids| self.get_message_metadata(ids));
         };
         let (criterion, filters) = resolve_criterion(&params, subject);
-        let mut conn = sqlite.lock_connection()?;
-        let tx = conn.transaction()?;
-        let (rows, total_matches) =
-            super::messages::select_snapshot(&tx, criterion.as_ref(), &filters, total)?;
-        let result = SearchRead::hydrate(
-            MessagePage {
-                rows,
-                total_matches,
-            },
-            visible,
-            |ids| query_metadata(&tx, ids),
-        )?;
-        tx.commit()?;
-        Ok(result)
+        sqlite.read(|conn| {
+            let tx = conn.transaction()?;
+            let (rows, total_matches) =
+                super::messages::select_snapshot(&tx, criterion.as_ref(), &filters, total)?;
+            let result = SearchRead::hydrate(
+                MessagePage {
+                    rows,
+                    total_matches,
+                },
+                visible,
+                |ids| query_metadata(&tx, ids),
+            )?;
+            tx.commit()?;
+            Ok(result)
+        })
     }
 
     pub(crate) fn message_with_recipients(
@@ -295,14 +359,15 @@ impl dyn MailRepository + '_ {
                 recipients: self.get_recipients(id)?,
             }));
         };
-        let mut conn = sqlite.lock_connection()?;
-        let tx = conn.transaction()?;
-        let Some(row) = get_message_by_id(&tx, id)?.filter(allowed) else {
-            return Ok(None);
-        };
-        let recipients = get_recipients(&tx, id)?;
-        tx.commit()?;
-        Ok(Some(MessageRead { row, recipients }))
+        sqlite.read(|conn| {
+            let tx = conn.transaction()?;
+            let Some(row) = get_message_by_id(&tx, id)?.filter(allowed) else {
+                return Ok(None);
+            };
+            let recipients = get_recipients(&tx, id)?;
+            tx.commit()?;
+            Ok(Some(MessageRead { row, recipients }))
+        })
     }
 }
 
@@ -490,6 +555,156 @@ mod tests {
             .expect("found");
         assert_eq!(next.row.subject.as_deref(), Some("after"));
         assert_eq!(next.recipients[0].0, "after@mail");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reader_rejects_replaced_index_before_or_during_a_snapshot() {
+        let (home, repo) = make_test_repo();
+        let db = home.path().join("test.db");
+        Connection::open(&db)
+            .expect("writer")
+            .execute_batch("INSERT INTO messages(ROWID) VALUES (7)")
+            .expect("seed");
+        let replacement = home.path().join("replacement");
+        Connection::open(&replacement)
+            .expect("replacement")
+            .execute_batch("CREATE TABLE messages(date_received, date_sent)")
+            .expect("schema");
+        let reader: &dyn MailRepository = &repo;
+        let result = reader.message_with_recipients(7, |_| {
+            std::fs::rename(&replacement, &db).expect("replace");
+            true
+        });
+        assert!(result.is_err(), "snapshot survived index replacement");
+        assert!(repo.get_message(7).is_err(), "stale handle reused");
+        assert!(SqliteMailRepository::new(&db).is_ok());
+    }
+
+    fn assert_draft_versions(repo: &dyn MailRepository, start: &std::sync::Barrier) {
+        start.wait();
+        for _ in 0..64 {
+            let draft = repo
+                .message_with_recipients(7, |_| true)
+                .expect("snapshot")
+                .expect("draft");
+            assert_eq!(draft.recipients.len(), 1);
+            assert_eq!(
+                draft.row.subject.as_deref(),
+                Some(draft.recipients[0].0.as_str())
+            );
+        }
+    }
+
+    fn edit_draft(writer: &Connection, start: &std::sync::Barrier) {
+        start.wait();
+        for revision in 0..64 {
+            let id = (revision % 2) + 1;
+            writer
+                .execute_batch("BEGIN IMMEDIATE")
+                .expect("writer lock");
+            writer
+                .execute("UPDATE messages SET subject=?1", [id])
+                .expect("subject");
+            std::thread::yield_now();
+            writer
+                .execute("UPDATE recipients SET address=?1", [id])
+                .expect("recipient");
+            writer.execute_batch("COMMIT").expect("publish");
+        }
+    }
+
+    #[test]
+    fn concurrent_wal_readers_keep_drafts_consistent_and_release_checkpoints() {
+        let (home, repo) = make_test_repo();
+        let db = home.path().join("test.db");
+        let writer = Connection::open(&db).expect("writer");
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode=WAL;
+             PRAGMA wal_autocheckpoint=4;
+             INSERT INTO subjects VALUES(1,'one'),(2,'two');
+             INSERT INTO addresses VALUES(1,'one'),(2,'two');
+             INSERT INTO messages(ROWID,subject) VALUES(7,1);
+             INSERT INTO recipients VALUES(7,1,0);",
+            )
+            .expect("seed draft");
+        let other = SqliteMailRepository::new(&db).expect("independent connection");
+        let start = std::sync::Barrier::new(5);
+        std::thread::scope(|scope| {
+            for reader in [&repo, &other, &repo, &other] {
+                scope.spawn(|| assert_draft_versions(reader, &start));
+            }
+            edit_draft(&writer, &start);
+        });
+        let busy: i64 = writer
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
+            .expect("checkpoint");
+        assert_eq!(busy, 0);
+        let integrity: String = writer
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .expect("check");
+        assert_eq!(integrity, "ok");
+    }
+
+    #[test]
+    fn failed_metadata_read_releases_rollback_lock_before_returning() {
+        let (home, repo) = make_test_repo();
+        let writer = Connection::open(home.path().join("test.db")).expect("writer");
+        writer
+            .busy_timeout(std::time::Duration::ZERO)
+            .expect("no wait");
+        writer
+            .execute_batch("PRAGMA journal_mode=DELETE; INSERT INTO messages(ROWID) VALUES(7)")
+            .expect("seed");
+        let reader: &dyn MailRepository = &repo;
+        let params = SearchParams {
+            limit: 2,
+            ..Default::default()
+        };
+        // This fixture deliberately omits summaries and attachments.
+        assert!(reader.read_search(params, None, true).is_err());
+        writer
+            .execute_batch("BEGIN EXCLUSIVE; DELETE FROM messages; COMMIT")
+            .expect("lock released");
+        assert!(repo.get_message(7).expect("fresh read").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replaced_wal_directory_releases_old_reader_and_requires_restart() {
+        let (home, initial) = make_test_repo();
+        drop(initial);
+        let writer = Connection::open(home.path().join("test.db")).expect("writer");
+        writer
+            .busy_timeout(std::time::Duration::ZERO)
+            .expect("no wait");
+        writer
+            .execute_batch("PRAGMA journal_mode=WAL; INSERT INTO messages(ROWID) VALUES(7)")
+            .expect("seed WAL");
+        let (other, _repo) = make_test_repo();
+        let base = TempDir::new().expect("root");
+        let live = base.path().join("Live");
+        std::os::unix::fs::symlink(home.path(), &live).expect("original");
+        let reader = SqliteMailRepository::new(live.join("test.db")).expect("reader");
+        assert!(reader.get_message(7).expect("read").is_some());
+        assert!(writer.execute_batch("PRAGMA journal_mode=DELETE").is_err());
+        std::fs::remove_file(&live).expect("unlink");
+        std::os::unix::fs::symlink(other.path(), &live).expect("replacement");
+        assert!(reader.get_message(7).is_err());
+        writer
+            .execute_batch("PRAGMA journal_mode=DELETE")
+            .expect("old WAL released");
+        std::fs::remove_file(&live).expect("unlink");
+        std::os::unix::fs::symlink(home.path(), &live).expect("restore");
+        assert!(reader.get_message(7).is_err(), "stale session resumed");
+        assert!(
+            SqliteMailRepository::new(live.join("test.db"))
+                .expect("restart")
+                .get_message(7)
+                .expect("read")
+                .is_some()
+        );
     }
 
     #[test]

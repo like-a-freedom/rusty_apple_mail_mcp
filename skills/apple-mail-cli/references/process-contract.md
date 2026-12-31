@@ -49,8 +49,11 @@ A structured error carries `error_kind`, `message`, and `guidance`.
   Set a nonempty `apple_mail_account` when scoping. Null and blank values are rejected.
 - Set `--mail-version` to a single directory name such as `V10`. Put the parent path in `--mail-directory`.
 - For `io_failure` while reading an attachment, check access to the file and sibling directories, then check local Mail sync.
-- Retry a database lock after a delay. A SQLite open failure can also surface as
-  `internal_error`. Check the exact path and read permissions before retrying.
+- Retry `database_locked` after a short delay. If Mail replaces the index during a read,
+  discard the result and retry after synchronization. Restart a running MCP server.
+- Use the original local database and journal files. The reader rejects symbolic links
+  and hard links to these files. Never rename, delete, repair or checkpoint Mail's files.
+  If SQLite reports a recovery error, let Mail reopen its database before retrying.
 - Account IDs in Scope and account Filters are literal. Use the spelling from discovery.
 - Ask for access or configuration when Full Disk Access, the mail path, the mail version, the account selector, or the Scope is missing.
 
