@@ -230,7 +230,8 @@ The server looks for `config.yaml` in two locations (first found wins):
 2. The home config at `~/.config/rusty_apple_mail_mcp/config.yaml`
 
 An unreadable file, invalid YAML or unknown key stops startup with exit 5. This prevents a broken
-account allowlist from silently granting access to all accounts.
+account allowlist from silently granting access to all accounts. Omit `apple_mail_account` for
+unrestricted access. An explicit null or blank value is invalid.
 
 Copy `config.example.yaml` to one of these locations and fill in your values:
 

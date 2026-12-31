@@ -14,7 +14,12 @@ pub fn default_mail_directory() -> PathBuf {
 }
 
 pub fn normalize_mail_directory(path: PathBuf) -> PathBuf {
-    expand_mail_directory(&path.to_string_lossy())
+    if let Ok(relative) = path.strip_prefix("~")
+        && let Some(home) = dirs::home_dir()
+    {
+        return home.join(relative);
+    }
+    path
 }
 
 pub fn expand_mail_directory(raw: &str) -> PathBuf {
@@ -44,5 +49,12 @@ mod tests {
         let expected = dirs::home_dir().expect("home dir").join("Library/Mail");
 
         assert_eq!(expand_mail_directory("~/Library/Mail"), expected);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn native_paths_survive_normalization() {
+        use std::os::unix::ffi::OsStrExt;
+        let path = PathBuf::from(std::ffi::OsStr::from_bytes(b"/mail/\xff"));
+        assert_eq!(normalize_mail_directory(path.clone()), path);
     }
 }

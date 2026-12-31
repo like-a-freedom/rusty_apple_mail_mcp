@@ -48,7 +48,7 @@ impl MailConfigBuilder {
 
         let mail_directory = match self.mail_directory {
             Some(path) => path,
-            None => match std::env::var("APPLE_MAIL_DIR").ok() {
+            None => match std::env::var_os("APPLE_MAIL_DIR") {
                 Some(dir) => PathBuf::from(dir),
                 None => match yaml.apple_mail_dir {
                     Some(dir) => super::yaml_config::expand_tilde(&dir),
@@ -69,7 +69,13 @@ impl MailConfigBuilder {
         let account_selectors: Vec<String> = match self.allowed_accounts {
             Some(accounts) => accounts,
             None => {
-                let from_env = std::env::var("APPLE_MAIL_ACCOUNT").ok();
+                let from_env = std::env::var_os("APPLE_MAIL_ACCOUNT")
+                    .map(|value| {
+                        value.into_string().map_err(|_| {
+                            MailMcpError::Config("APPLE_MAIL_ACCOUNT must be valid UTF-8".into())
+                        })
+                    })
+                    .transpose()?;
                 let from_yaml = yaml.apple_mail_account;
                 let raw = from_env.as_deref().or(from_yaml.as_deref());
                 parse_account_selectors(raw)?

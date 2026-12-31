@@ -7,8 +7,18 @@ const CONFIG_FILENAME: &str = "config.yaml";
 pub struct YamlConfig {
     pub apple_mail_dir: Option<String>,
     pub apple_mail_version: Option<String>,
+    #[serde(default, deserialize_with = "explicit_scope")]
     pub apple_mail_account: Option<String>,
     pub log_level: Option<String>,
+}
+
+// An absent key opts out of scoping. An explicitly empty allowlist is a configuration error.
+fn explicit_scope<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<String>, D::Error> {
+    use serde::Deserialize;
+    Option::<String>::deserialize(input)?
+        .filter(|s| s.split(',').any(|part| !part.trim().is_empty()))
+        .map(Some)
+        .ok_or_else(|| serde::de::Error::custom("empty account scope"))
 }
 
 impl YamlConfig {
@@ -57,9 +67,7 @@ impl YamlConfig {
     }
 
     fn config_path_home() -> Option<PathBuf> {
-        let home = std::env::var("HOME")
-            .or_else(|_| std::env::var("USERPROFILE"))
-            .ok()?;
+        let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
         Some(
             PathBuf::from(home)
                 .join(".config")

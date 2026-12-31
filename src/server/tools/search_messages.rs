@@ -416,13 +416,13 @@ fn resolve_account_filter(
         return Ok(None);
     };
 
+    let id = value.trim();
+    if crate::db::mailbox_account_id(&format!("{id}/")).as_deref() == Some(id)
+        && allowed_account_ids.is_none_or(|ids| ids.iter().any(|allowed| allowed == id))
+    {
+        return Ok(Some(id.to_owned()));
+    }
     if account_metadata.is_empty() {
-        let id = value.trim();
-        if crate::db::mailbox_account_id(&format!("{id}/")).as_deref() == Some(id)
-            && allowed_account_ids.is_none_or(|ids| ids.iter().any(|allowed| allowed == id))
-        {
-            return Ok(Some(id.to_owned()));
-        }
         return Err(MailMcpError::Validation(format!(
             "Account filter \"{value}\" cannot be resolved without account metadata. \
              Use a canonical account ID from list_accounts (e.g. ews://UUID)."
@@ -1266,6 +1266,19 @@ mod tests {
         let metadata = make_metadata([("ews://work", "Work Email", "user@work.example.com")]);
         let result = resolve_account_filter(Some("ews://work"), &metadata, None).unwrap();
         assert_eq!(result.as_deref(), Some("ews://work"));
+    }
+
+    #[test]
+    fn canonical_filter_when_metadata_is_partial_still_obeys_scope() {
+        let metadata = make_metadata([("ews://work", "Work", "work@example.org")]);
+        let id = "imap://other";
+        assert_eq!(
+            resolve_account_filter(Some(id), &metadata, None)
+                .unwrap()
+                .as_deref(),
+            Some(id)
+        );
+        assert!(resolve_account_filter(Some(id), &metadata, Some(&["ews://work".into()])).is_err());
     }
 
     #[test]

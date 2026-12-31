@@ -1382,11 +1382,11 @@ mod mcp_stdio {
     use super::*;
     use serde_json::{Value, json};
     use std::io::{BufRead, BufReader, Write};
-    use std::process::{Child, ChildStdout, Stdio};
+    use std::process::{Child, Stdio};
 
     struct Session {
         child: Child,
-        output: BufReader<ChildStdout>,
+        output: std::sync::mpsc::Receiver<String>,
         _home: TempDir,
     }
 
@@ -1408,7 +1408,15 @@ mod mcp_stdio {
                 .stdout(Stdio::piped())
                 .spawn()
                 .expect("MCP process");
-            let output = BufReader::new(child.stdout.take().expect("stdout"));
+            let reader = BufReader::new(child.stdout.take().expect("stdout"));
+            let (send, output) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                for line in reader.lines().map_while(Result::ok) {
+                    if send.send(line).is_err() {
+                        break;
+                    }
+                }
+            });
             Self {
                 child,
                 output,
@@ -1424,8 +1432,10 @@ mod mcp_stdio {
             });
             let request = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params});
             writeln!(self.child.stdin.as_mut().expect("stdin"), "{request}").expect("write");
-            let mut line = String::new();
-            self.output.read_line(&mut line).expect("read");
+            let line = self
+                .output
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("timely MCP response");
             let reply: Value = serde_json::from_str(&line).expect("JSON-RPC");
             assert_eq!(reply["id"], 1);
             assert_eq!(reply["jsonrpc"], "2.0");
@@ -1483,8 +1493,8 @@ fn invalid_yaml_scope_cannot_fall_back_to_unrestricted_mail() {
     let (home, directory, version) = seed_mail();
     let folder = home.path().join(".config/rusty_apple_mail_mcp");
     std::fs::create_dir_all(&folder).unwrap();
-    for invalid in ["apple_mail_account: [private", "apple_mail_acount: private"] {
-        std::fs::write(folder.join("config.yaml"), invalid).unwrap();
+    let path = folder.join("config.yaml");
+    let assert_closed = || {
         let reply = cli()
             .env_clear()
             .env("HOME", home.path())
@@ -1504,5 +1514,26 @@ fn invalid_yaml_scope_cannot_fall_back_to_unrestricted_mail() {
         let error: serde_json::Value =
             serde_json::from_str(stderr.lines().last().unwrap()).unwrap();
         assert_eq!(error["error_kind"], "config_error");
+    };
+    for invalid in [
+        "apple_mail_account: [private",
+        "apple_mail_acount: private",
+        "apple_mail_account: null",
+        "apple_mail_account:",
+        "apple_mail_account: ''",
+    ] {
+        std::fs::write(&path, invalid).unwrap();
+        assert_closed();
+    }
+    std::fs::write(&path, [0xff, 0xff]).unwrap();
+    assert_closed();
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    assert_closed();
+    #[cfg(unix)]
+    {
+        std::fs::remove_dir(&path).unwrap();
+        std::os::unix::fs::symlink(folder.join("missing"), &path).unwrap();
+        assert_closed();
     }
 }
