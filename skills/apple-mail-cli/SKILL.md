@@ -71,6 +71,8 @@ lookup ends with `has_more` false.
 ## 4. Read message windows
 
 `get-message` returns one message. Recipients come only when you ask for them.
+If a local file cannot be matched within the account, report the missing content.
+A partial response without a continuation offset cannot be resumed.
 
 When `outcome` is `partial`, continue the same message with the returned `window.next_offset` and
 `window.source_revision`. For exhaustive work, close every required window.

@@ -1322,3 +1322,35 @@ fn search_when_participant_has_no_matches_then_guidance_names_the_participant() 
         "the empty Page must name the participant Filter: {guidance}"
     );
 }
+
+#[test]
+fn get_message_when_only_another_account_has_the_file_then_withholds_content() {
+    let (home, config) = make_test_config();
+    seed_accounts_db(home.path());
+    seed_emlx_in_account(
+        &config,
+        "account-b",
+        "INBOX",
+        1,
+        "Message-ID: <msg1@mail>\nSubject: Private\n\nOther account body",
+    );
+    let output = cli()
+        .env("HOME", home.path())
+        .env_remove("APPLE_MAIL_ACCOUNT")
+        .arg("--mail-directory")
+        .arg(home.path())
+        .args([
+            "--mail-version",
+            "V10",
+            "--scope-account",
+            "Personal Gmail",
+            "get-message",
+            "--message-id",
+            "1",
+        ])
+        .output()
+        .expect("get message");
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).expect("message");
+    assert_eq!(value["outcome"], "partial");
+    assert!(value["message"]["body"].is_null());
+}
