@@ -1912,3 +1912,23 @@ fn cli_leaves_crash_recovery_to_the_writer() {
     assert_healthy_index(&writer);
     assert_inventory_count(&config, 1);
 }
+
+#[test]
+fn truncated_emlx_header_preserves_metadata_without_a_restart_loop() {
+    let (home, config) = make_test_config();
+    let path = seed_emlx_in_account(&config, "account-a", "INBOX", 1, "");
+    std::fs::write(path, "1\nMessage-ID: <msg1@mail>\n\nBody").expect("truncated");
+    let output = cli()
+        .env_clear()
+        .env("HOME", home.path())
+        .arg("--mail-directory")
+        .arg(home.path())
+        .args(["get-message", "--message-id", "1"])
+        .output()
+        .expect("read");
+    assert!(output.status.success(), "{output:?}");
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).expect("result");
+    assert_eq!(result["outcome"], "partial");
+    assert_eq!(result["message"]["subject"], "Q3 Review");
+    assert!(result["message"]["body"].is_null());
+}

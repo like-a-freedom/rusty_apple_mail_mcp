@@ -80,6 +80,8 @@ lookup ends with `has_more` false.
 `get-message` returns one message. Recipients come only when you ask for them.
 If a local file cannot be matched within the selected mailbox, report the missing content.
 Previews skip files with a missing or conflicting indexed Message-ID.
+If a message changes between lookup and reading, discard the previous window and
+restart at offset 0 after Mail finishes syncing.
 After Mail finishes syncing, retry `get-message` to refresh the file lookup. A full
 download takes precedence over its partial copy. To read only the body when the
 attachment directory is unavailable, pass `--include-attachments-summary false`.

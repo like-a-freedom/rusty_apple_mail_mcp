@@ -1,5 +1,4 @@
 //! File and payload change detection for content windows.
-use std::path::Path;
 
 /// Compute a weak source revision from file metadata.
 ///
@@ -15,10 +14,9 @@ pub fn compute_source_revision(
 }
 
 pub(crate) fn file_source_revision(
-    path: &Path,
+    metadata: &std::fs::Metadata,
     extraction_version: &str,
 ) -> Result<String, crate::error::MailMcpError> {
-    let metadata = std::fs::metadata(path)?;
     let modified = metadata
         .modified()?
         .duration_since(std::time::UNIX_EPOCH)

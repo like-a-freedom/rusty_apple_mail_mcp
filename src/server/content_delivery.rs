@@ -160,14 +160,6 @@ impl From<DeliveryError> for crate::error::MailMcpError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mail::revision::file_source_revision;
-
-    #[test]
-    fn revision_when_file_is_missing_then_returns_an_error() {
-        let home = tempfile::tempdir().unwrap();
-        assert!(file_source_revision(&home.path().join("missing"), "v2").is_err());
-    }
-
     const TEST_REVISION: &str = "100:1700000000.0:v1";
 
     fn window(content: &str, offset: usize, limit: usize) -> ContentWindow {

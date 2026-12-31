@@ -85,7 +85,6 @@ pub(crate) const MAX_EXTERNAL_ATTACHMENT_BYTES: u64 = 256 * 1024 * 1024;
 /// Returns [`MailMcpError::BodyFileNotFound`] when the file is missing and
 /// [`MailMcpError::Validation`] when the file exceeds `max_bytes`.
 fn read_file_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, MailMcpError> {
-    use std::io::Read;
     let file = fs::File::open(path).map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
             MailMcpError::BodyFileNotFound {
@@ -95,6 +94,11 @@ fn read_file_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, MailMcpErro
             MailMcpError::Io(error)
         }
     })?;
+    read_bounded(file, max_bytes)
+}
+
+fn read_bounded(file: fs::File, max_bytes: u64) -> Result<Vec<u8>, MailMcpError> {
+    use std::io::Read;
     let too_large = || {
         MailMcpError::Validation(format!(
             "File is too large to read into memory (limit {max_bytes} bytes)."
@@ -122,17 +126,36 @@ pub(crate) enum Payloads {
 }
 
 pub(crate) fn read_revision(
-    path: &Path,
+    located: &super::locator::LocatedMessage,
     payloads: Payloads,
 ) -> Result<(ParsedEmail, String), MailMcpError> {
     use super::revision::file_source_revision;
-    let source = file_source_revision(path, "v2")?;
-    let parsed = parse_emlx_internal(path, payloads)?;
-    if file_source_revision(path, "v2")? != source {
+    let path = located.path();
+    let changed =
+        || MailMcpError::Validation("Message changed while reading. Restart at offset 0.".into());
+    located
+        .unchanged(&path.symlink_metadata()?)?
+        .ok_or_else(changed)?;
+    let file = fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    located.unchanged(&metadata)?.ok_or_else(changed)?;
+    let source = file_source_revision(&metadata, "v2")?;
+    let bytes = read_bounded(file, MAX_EMLX_BYTES)?;
+    let message = emlx_content(&bytes, path)?;
+    if !located
+        .matches(message)
+        .map_err(|_| MailMcpError::BodyFileNotFound {
+            path: path.to_owned(),
+        })?
+    {
         return Err(MailMcpError::Validation(
-            "Message changed while reading. Restart at offset 0.".into(),
+            "Message identity changed during Mail sync. Restart at offset 0.".into(),
         ));
     }
+    let parsed = parse_message(message, path, payloads)?;
+    located
+        .unchanged(&path.symlink_metadata()?)?
+        .ok_or_else(changed)?;
     Ok((parsed, source))
 }
 
@@ -146,18 +169,28 @@ fn message_bytes(file: &[u8]) -> Option<&[u8]> {
     file.get(end + 1..)?.get(..count)
 }
 
-pub(crate) fn parse_emlx_body(path: &Path) -> Result<ParsedEmail, MailMcpError> {
-    parse_emlx_internal(path, Payloads::Body)
+fn emlx_content<'a>(file: &'a [u8], path: &Path) -> Result<&'a [u8], MailMcpError> {
+    message_bytes(file).ok_or_else(|| MailMcpError::BodyFileNotFound {
+        path: path.to_owned(),
+    })
 }
 
 fn parse_emlx_internal(path: &Path, payloads: Payloads) -> Result<ParsedEmail, MailMcpError> {
-    let file_bytes = read_file_bounded(path, MAX_EMLX_BYTES)?;
+    let bytes = read_file_bounded(path, MAX_EMLX_BYTES)?;
+    parse_message(emlx_content(&bytes, path)?, path, payloads)
+}
 
-    let message = message_bytes(&file_bytes)
-        .and_then(|bytes| MessageParser::default().parse(bytes))
-        .ok_or_else(|| MailMcpError::BodyFileNotFound {
-            path: path.to_owned(),
-        })?;
+fn parse_message(
+    bytes: &[u8],
+    path: &Path,
+    payloads: Payloads,
+) -> Result<ParsedEmail, MailMcpError> {
+    let message =
+        MessageParser::default()
+            .parse(bytes)
+            .ok_or_else(|| MailMcpError::BodyFileNotFound {
+                path: path.to_owned(),
+            })?;
     // Extract body text (prefer plain text, fallback to HTML)
     let body_text = message
         .text_body()
@@ -671,7 +704,7 @@ Hello, World!
             email.push_str("--b--\n");
             let path = dir.join("Messages/1.emlx");
             fs::write(&path, format!("{}\n{email}", email.len())).unwrap();
-            let (selected, _) = read_revision(&path, Payloads::Only(1)).expect("second only");
+            let selected = parse_emlx_internal(&path, Payloads::Only(1)).expect("second only");
             assert_eq!(selected.attachments.len(), 1);
             assert_eq!(
                 selected.attachments[0].content.as_deref(),
@@ -856,13 +889,16 @@ Hello, World!
         let first = parse_emlx(&path).expect("all");
         assert!(!first.attachments[0].is_inline);
         fs::write(home.path().join("Attachments"), "invalid").expect("block discovery");
-        let (parsed, _) = read_revision(&path, Payloads::Only(0)).expect("embedded");
+        let parsed = parse_emlx_internal(&path, Payloads::Only(0)).expect("embedded");
         assert_eq!(
             parsed.attachments[0].content.as_deref(),
             Some(b"Selected".as_slice())
         );
         assert_eq!(
-            parse_emlx_body(&path).expect("body").body_text.as_deref(),
+            parse_emlx_internal(&path, Payloads::Body)
+                .expect("body")
+                .body_text
+                .as_deref(),
             Some("Body")
         );
         assert!(parse_emlx(&path).is_err());

@@ -211,7 +211,7 @@ fn without_body(result: GetMessageResult) -> GetMessageResponse {
 }
 
 fn read_content(
-    path: &std::path::Path,
+    path: &crate::mail::locator::LocatedMessage,
     id: i64,
     mut result: GetMessageResult,
     params: &GetMessageParams,

@@ -1,6 +1,6 @@
 //! Shared message lookup helpers for read-only tool handlers.
 
-use std::path::PathBuf;
+use super::locator::LocatedMessage;
 
 use crate::config::MailConfig;
 use crate::db::MailRepository;
@@ -47,7 +47,7 @@ pub(crate) fn locate_message_file(
     locator: &EmlxLocator<'_>,
     config: &MailConfig,
     row: &MessageRow,
-) -> std::io::Result<Option<PathBuf>> {
+) -> std::io::Result<Option<LocatedMessage>> {
     locator.locate_row(config, row, crate::mail::locator::LookupMode::Full)
 }
 
@@ -97,6 +97,72 @@ mod tests {
     }
 
     #[test]
+    fn read_rejects_an_emlx_replaced_after_lookup() {
+        let home = TempDir::new().expect("home");
+        let config = make_test_config(&home, None);
+        let repo = repo_with_message(Some("imap://a/INBOX".into()));
+        let row = repo.get_message(1).expect("row").expect("present");
+        let dir = home.path().join("V10/a/INBOX.mbox/Messages");
+        fs::create_dir_all(&dir).expect("mailbox");
+        let path = dir.join("1.emlx");
+        let write = |id: &str| {
+            let text = format!("Message-ID: <{id}@mail>\nContent-Type: text/plain\n\nBody");
+            fs::write(&path, format!("{}\n{text}", text.len())).expect("write");
+        };
+        let registry = crate::mail::CacheRegistry::new();
+        let locator = EmlxLocator::new(&registry);
+        for mode in [
+            crate::mail::locator::LookupMode::Quick,
+            crate::mail::locator::LookupMode::Full,
+        ] {
+            write("msg1");
+            let located = locator
+                .locate_row(&config, &row, mode)
+                .expect("lookup")
+                .expect("match");
+            let original = path
+                .metadata()
+                .expect("metadata")
+                .modified()
+                .expect("mtime");
+            write("msg2");
+            fs::File::open(&path)
+                .expect("open")
+                .set_modified(original)
+                .expect("restore mtime");
+            assert!(
+                crate::mail::parser::read_revision(&located, crate::mail::parser::Payloads::Body)
+                    .is_err()
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn headerless_match_cannot_be_redirected_after_lookup() {
+        let home = TempDir::new().expect("home");
+        let config = make_test_config(&home, None);
+        let repo = repo_with_message(Some("imap://a/INBOX".into()));
+        let row = repo.get_message(1).expect("row").expect("present");
+        let dir = home.path().join("V10/a/INBOX.mbox/Messages");
+        fs::create_dir_all(&dir).expect("mailbox");
+        let path = dir.join("1.emlx");
+        let text = "Content-Type: text/plain\n\nBody";
+        fs::write(&path, format!("{}\n{text}", text.len())).expect("write");
+        let registry = crate::mail::CacheRegistry::new();
+        let locator = EmlxLocator::new(&registry);
+        let file = locate_message_file(&locator, &config, &row)
+            .expect("locate")
+            .expect("found");
+        let renamed = home.path().join("moved");
+        fs::rename(&dir, &renamed).expect("move");
+        std::os::unix::fs::symlink(&renamed, &dir).expect("redirect");
+        assert!(
+            crate::mail::parser::read_revision(&file, crate::mail::parser::Payloads::Body).is_err()
+        );
+    }
+
+    #[test]
     fn scoped_lookup_never_borrows_a_prefixed_account_directory() {
         let home = TempDir::new().expect("home");
         let config = make_test_config(&home, Some(vec!["imap://user@test".into()]));
@@ -109,9 +175,10 @@ mod tests {
         fs::write(dir.join("1.emlx"), "24\nMessage-ID: <msg1@mail>\n\n").expect("write");
         let registry = crate::mail::CacheRegistry::new();
         let locator = EmlxLocator::new(&registry);
-        assert_eq!(
-            locate_message_file(&locator, &config, &row).expect("lookup"),
-            None
+        assert!(
+            locate_message_file(&locator, &config, &row)
+                .expect("lookup")
+                .is_none()
         );
     }
 

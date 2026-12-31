@@ -71,6 +71,7 @@ impl<'a> EmlxLocator<'a> {
         self.locate(request, LookupMode::Full, AccountLayout::Legacy)
             .ok()
             .flatten()
+            .map(|message| message.path)
     }
 
     /// Locate the `.emlx` file using cache and direct-path heuristics only.
@@ -119,6 +120,7 @@ impl<'a> EmlxLocator<'a> {
         self.locate(request, LookupMode::Quick, AccountLayout::Legacy)
             .ok()
             .flatten()
+            .map(|message| message.path)
     }
 
     pub(crate) fn locate_row(
@@ -126,7 +128,7 @@ impl<'a> EmlxLocator<'a> {
         config: &crate::config::MailConfig,
         row: &crate::db::MessageRow,
         mode: LookupMode,
-    ) -> std::io::Result<Option<PathBuf>> {
+    ) -> std::io::Result<Option<LocatedMessage>> {
         let Some(url) = row.mailbox_url.as_deref() else {
             return Ok(None);
         };
@@ -148,7 +150,9 @@ impl<'a> EmlxLocator<'a> {
         );
         // Index rows identify an exact account. A prefixed legacy directory
         // can itself belong to another account, even with identical headers.
-        self.locate(request, mode, AccountLayout::Exact)
+        Ok(self
+            .locate(request, mode, AccountLayout::Exact)?
+            .map(|candidate| candidate.bind(config.mail_directory.join(&config.mail_version))))
     }
 
     fn locate(
@@ -156,7 +160,7 @@ impl<'a> EmlxLocator<'a> {
         request: Lookup<'_>,
         mode: LookupMode,
         layout: AccountLayout,
-    ) -> std::io::Result<Option<PathBuf>> {
+    ) -> std::io::Result<Option<Candidate>> {
         let root = &request.key.mail_root;
         let candidates = candidate_mailbox_directories(root, request.url, layout);
         for dir in candidates {
@@ -170,10 +174,11 @@ impl<'a> EmlxLocator<'a> {
             if !is_local_file_tree(root, &dir) || !exact_entry(root, host)? {
                 continue;
             }
-            if let Some(path) = self.locate_in(&dir, &request, mode)? {
+            if let Some(candidate) = self.locate_in(&dir, &request, mode)? {
                 // The cache and the caller each own the resolved path.
-                self.registry.insert_path(request.key, path.clone());
-                return Ok(Some(path));
+                self.registry
+                    .insert_path(request.key, candidate.path.clone());
+                return Ok(Some(candidate));
             }
         }
         Ok(None)
@@ -184,7 +189,7 @@ impl<'a> EmlxLocator<'a> {
         dir: &Path,
         request: &Lookup<'_>,
         mode: LookupMode,
-    ) -> std::io::Result<Option<PathBuf>> {
+    ) -> std::io::Result<Option<Candidate>> {
         let cached_header = request
             .header
             .and_then(|id| self.lookup_mailbox_header_cached(dir, id));
@@ -201,12 +206,12 @@ impl<'a> EmlxLocator<'a> {
             .chain(indexed)
         {
             if let Some(full) = complete_sibling(dir, &path)?
-                && request.accepts(dir, &full)?
+                && let Some(found) = request.candidate(dir, &full)?
             {
-                return Ok(Some(full));
+                return Ok(Some(found));
             }
-            if request.accepts(dir, &path)? {
-                return Ok(Some(path));
+            if let Some(found) = request.candidate(dir, &path)? {
+                return Ok(Some(found));
             }
         }
         if matches!(mode, LookupMode::Quick) {
@@ -215,31 +220,26 @@ impl<'a> EmlxLocator<'a> {
         self.scan_mailbox(dir, request)
     }
 
-    fn scan_mailbox(&self, dir: &Path, request: &Lookup<'_>) -> std::io::Result<Option<PathBuf>> {
+    fn scan_mailbox(&self, dir: &Path, request: &Lookup<'_>) -> std::io::Result<Option<Candidate>> {
         let mut index = build_mailbox_index(dir)?;
         let stem = &request.ids[0];
         let result = if let Some(header) = request.header {
             let status = ensure_mailbox_headers(&mut index);
             if let Some(path) = index.by_header.get(&header_key(header)) {
-                request.accepts(dir, path)?.then(|| path.to_owned())
+                request.candidate(dir, path)?
             } else {
                 status?;
-                index
-                    .by_stem
-                    .get(stem)
-                    .filter(|path| {
-                        index.headers_loaded
-                            && is_mailbox_message(dir, path)
-                            && matches!(extract_message_id_header_uncached(path), Ok(None))
-                    })
-                    .cloned()
+                match index.by_stem.get(stem) {
+                    Some(path) if index.headers_loaded && is_mailbox_message(dir, path) => {
+                        Candidate::inspect(path, Identity::Headerless)?
+                    }
+                    _ => None,
+                }
             }
+        } else if let Some(path) = index.by_stem.get(stem) {
+            request.candidate(dir, path)?
         } else {
-            index
-                .by_stem
-                .get(stem)
-                .filter(|path| is_mailbox_message(dir, path))
-                .cloned()
+            None
         };
         self.registry.insert_mailbox_index(dir.to_owned(), index);
         Ok(result)
@@ -258,6 +258,90 @@ impl<'a> EmlxLocator<'a> {
 pub(crate) enum LookupMode {
     Quick,
     Full,
+}
+
+/// Carry the lookup evidence through to the bytes consumed by the MIME parser.
+#[derive(Debug)]
+struct Candidate {
+    path: PathBuf,
+    identity: Identity,
+    metadata: fs::Metadata,
+}
+
+#[derive(Debug)]
+enum Identity {
+    RowOnly,
+    Headerless,
+    MessageId(String),
+}
+
+impl Candidate {
+    fn inspect(path: &Path, identity: Identity) -> std::io::Result<Option<Self>> {
+        let file = fs::File::open(path)?;
+        let metadata = file.metadata()?;
+        if !matches!(identity, Identity::RowOnly) && !identity.accepts(header_from_file(file)?) {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            path: path.to_owned(),
+            identity,
+            metadata,
+        }))
+    }
+
+    fn bind(self, root: PathBuf) -> LocatedMessage {
+        LocatedMessage {
+            candidate: self,
+            root,
+        }
+    }
+}
+
+impl Identity {
+    fn accepts(&self, found: Option<String>) -> bool {
+        match self {
+            Self::RowOnly => true,
+            Self::Headerless => found.is_none(),
+            Self::MessageId(expected) => found.is_some_and(|id| header_key(&id) == *expected),
+        }
+    }
+}
+
+/// A scoped lookup includes the identity of the selected file across sync.
+#[derive(Debug)]
+pub(crate) struct LocatedMessage {
+    candidate: Candidate,
+    root: PathBuf,
+}
+
+impl LocatedMessage {
+    pub(super) fn path(&self) -> &Path {
+        &self.candidate.path
+    }
+
+    pub(super) fn unchanged(&self, current: &fs::Metadata) -> std::io::Result<bool> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if current.dev() != self.candidate.metadata.dev()
+                || current.ino() != self.candidate.metadata.ino()
+            {
+                return Ok(false);
+            }
+        }
+        Ok(current.is_file()
+            && current.len() == self.candidate.metadata.len()
+            && current.modified()? == self.candidate.metadata.modified()?
+            && check_local_file_tree(&self.root, self.path())?)
+    }
+
+    pub(super) fn matches(&self, message: &[u8]) -> std::io::Result<bool> {
+        if matches!(self.candidate.identity, Identity::RowOnly) {
+            return Ok(true);
+        }
+        let message = &message[..message.len().min(256 * 1024)];
+        Ok(self.candidate.identity.accepts(read_message_id(message)?))
+    }
 }
 
 #[derive(Debug)]
@@ -295,23 +379,20 @@ impl<'a> Lookup<'a> {
         }
     }
 
-    fn accepts(&self, dir: &Path, path: &Path) -> std::io::Result<bool> {
+    fn candidate(&self, dir: &Path, path: &Path) -> std::io::Result<Option<Candidate>> {
         if !is_mailbox_message(dir, path) {
-            return Ok(false);
+            return Ok(None);
         }
         let name = path
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or_default();
-        let Some(expected) = self.header else {
-            return Ok(matches_candidate(name, &self.ids));
+        let identity = match self.header {
+            Some(id) => Identity::MessageId(header_key(id)),
+            None if matches_candidate(name, &self.ids) => Identity::RowOnly,
+            None => return Ok(None),
         };
-        // A path may be reused after sync. Never validate against a cached header.
-        match extract_message_id_header_uncached(path) {
-            Ok(Some(found)) => {
-                Ok(found.trim_matches(['<', '>']) == expected.trim_matches(['<', '>']))
-            }
-            Ok(None) => Ok(false),
+        match Candidate::inspect(path, identity) {
             Err(error)
                 if matches!(
                     error.kind(),
@@ -320,9 +401,9 @@ impl<'a> Lookup<'a> {
                         | std::io::ErrorKind::UnexpectedEof
                 ) =>
             {
-                Ok(false)
+                Ok(None)
             }
-            Err(error) => Err(error),
+            result => result,
         }
     }
 }
@@ -591,10 +672,18 @@ fn ensure_mailbox_headers(index: &mut MailboxIndex) -> std::io::Result<()> {
 
 // A headerless message is usable by row ID only after reading the entire header block.
 fn extract_message_id_header_uncached(path: &Path) -> std::io::Result<Option<String>> {
-    let file = fs::File::open(path)?;
+    header_from_file(fs::File::open(path)?)
+}
+
+fn header_from_file(file: fs::File) -> std::io::Result<Option<String>> {
     let mut reader = BufReader::new(std::io::Read::take(file, 256 * 1024));
     let mut line = String::new();
     reader.read_line(&mut line)?;
+    read_message_id(reader)
+}
+
+fn read_message_id(mut reader: impl BufRead) -> std::io::Result<Option<String>> {
+    let mut line = String::new();
     let mut value: Option<String> = None;
     let mut continuing = false;
     loop {
@@ -633,6 +722,39 @@ mod tests {
 
     fn test_registry() -> CacheRegistry {
         CacheRegistry::new()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn headerless_scan_keeps_the_file_identity_seen_during_selection() {
+        let home = TempDir::new().expect("home");
+        let dir = home.path().join("INBOX.mbox");
+        fs::create_dir_all(dir.join("Messages")).expect("mailbox");
+        let path = dir.join("Messages/1.emlx");
+        let text = "Content-Type: text/plain\n\nBody";
+        fs::write(&path, format!("{}\n{text}", text.len())).expect("write");
+        let registry = test_registry();
+        let locator = EmlxLocator::new(&registry);
+        let request = Lookup::new(
+            home.path().to_owned(),
+            "imap://a/INBOX",
+            1,
+            &[],
+            Some("msg1@mail"),
+        );
+        let matched = locator
+            .scan_mailbox(&dir, &request)
+            .expect("scan")
+            .expect("match");
+        let replacement = home.path().join("replacement");
+        fs::copy(&path, &replacement).expect("copy");
+        fs::rename(replacement, &path).expect("replace");
+        let located = matched.bind(home.path().to_owned());
+        assert!(
+            !located
+                .unchanged(&path.metadata().expect("metadata"))
+                .expect("check")
+        );
     }
 
     #[test]
@@ -1266,7 +1388,8 @@ mod tests {
                         Some("<lazy-cache@example.com>")
                     )
                 )
-                .expect("scan"),
+                .expect("scan")
+                .map(|located| located.path),
             Some(emlx_path.clone())
         );
 

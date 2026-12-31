@@ -7,7 +7,7 @@ use crate::db::{
 };
 use crate::error::MailMcpError;
 use crate::mail::EmlxLocator;
-use crate::mail::parser::parse_emlx_body;
+use crate::mail::parser::{Payloads, read_revision};
 use crate::server::tools::ResponseOutcome;
 use crate::{MailConfig, MessageMeta};
 use schemars::JsonSchema;
@@ -411,7 +411,7 @@ impl Hydration<'_> {
             .locator
             .locate_row(self.config, row, crate::mail::locator::LookupMode::Quick)
             .ok()??;
-        let parsed = parse_emlx_body(&path).ok()?;
+        let (parsed, _) = read_revision(&path, Payloads::Body).ok()?;
         let body = parsed.body_text.or_else(|| {
             parsed
                 .body_html
