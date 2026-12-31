@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 use walkdir::WalkDir;
 
-use super::scoped_file::{ScopedFile, check_local_file_tree};
+use super::scoped_file::{ScopedFile, check_local_file_tree, is_single_file};
 
 use crate::domain::{MailboxSegment, MailboxUrl};
 use crate::mail::cache::{CacheKey, CacheRegistry, MailboxIndex};
@@ -292,6 +292,9 @@ impl LocatedMessage {
     fn inspect(root: &Path, path: &Path, identity: Identity) -> std::io::Result<Option<Self>> {
         let handle = fs::File::open(path)?;
         let metadata = handle.metadata()?;
+        if !is_single_file(&metadata) {
+            return Ok(None);
+        }
         if !matches!(identity, Identity::RowOnly) && !identity.accepts(header_from_file(handle)?) {
             return Ok(None);
         }
@@ -622,6 +625,9 @@ fn ensure_mailbox_headers(index: &mut MailboxIndex) -> std::io::Result<()> {
 
 // A headerless message is usable by row ID only after reading the entire header block.
 fn extract_message_id_header_uncached(path: &Path) -> std::io::Result<Option<String>> {
+    if !is_single_file(&path.symlink_metadata()?) {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
     header_from_file(fs::File::open(path)?)
 }
 

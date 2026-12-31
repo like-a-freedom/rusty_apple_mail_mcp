@@ -37,6 +37,10 @@ Scope is the startup allowlist and applies to every later call. Pass it with
 top-level `--account` is a deprecated alias of the same thing. The `--account` flag on `search`
 filters a single call; Scope applies to all of them.
 
+Use a Mail directory with real version and MailData directories. Symbolic links
+at either level stop startup. The reader skips linked messages and external
+attachments whose file identity cannot be limited to one path.
+
 Run `list-accounts` before using an account ID or mailbox name. Add `--include-mailboxes`
 for account and mailbox counts from the same snapshot, including empty mailboxes.
 You can filter by a listed name or email even without startup Scope. If macOS

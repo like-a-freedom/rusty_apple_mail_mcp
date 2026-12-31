@@ -59,10 +59,23 @@ impl ScopedFile {
                 return Ok(false);
             }
         }
-        Ok(current.is_file()
+        Ok(is_single_file(current)
             && current.len() == self.metadata.len()
             && current.modified()? == self.metadata.modified()?)
     }
+}
+
+// A second directory entry could belong to another account, or alias a live
+// SQLite file. Do not open such a file even to read a candidate MIME header.
+pub(super) fn is_single_file(metadata: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.nlink() != 1 {
+            return false;
+        }
+    }
+    metadata.is_file()
 }
 
 /// Distinguish rejected paths from incomplete metadata checks during enumeration.
@@ -70,13 +83,17 @@ pub(super) fn check_local_file_tree(root: &Path, path: &Path) -> std::io::Result
     let Ok(relative) = path.strip_prefix(root) else {
         return Ok(false);
     };
+    if !root.symlink_metadata()?.is_dir() {
+        return Ok(false);
+    }
     let mut current = root.to_owned();
     for part in relative.components() {
         if !matches!(part, std::path::Component::Normal(_)) {
             return Ok(false);
         }
         current.push(part);
-        if current.symlink_metadata()?.is_symlink() {
+        let entry = current.symlink_metadata()?;
+        if !entry.is_dir() && !is_single_file(&entry) {
             return Ok(false);
         }
     }

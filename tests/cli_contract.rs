@@ -2147,3 +2147,53 @@ fn build_config_fails_on_empty_mail_version() {
     let error: serde_json::Value = serde_json::from_slice(&output.stderr).expect("error");
     assert_eq!(error["error_kind"], "config_error");
 }
+
+#[cfg(unix)]
+#[test]
+fn mail_layout_does_not_follow_redirected_index_directories() {
+    for subdir in ["V10", "V10/MailData"] {
+        let (home, config) = make_test_config();
+        let original = home.path().join(subdir);
+        let other = home.path().join("other");
+        std::fs::rename(&original, &other).expect("move directory");
+        std::os::unix::fs::symlink(&other, &original).expect("link directory");
+        let output = isolated_inventory(&config);
+        assert_eq!(output.status.code(), Some(5), "{subdir}: {output:?}");
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("config_error"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn scoped_message_ignores_hard_link_to_another_account() {
+    let (home, config) = make_test_config();
+    seed_accounts_db(home.path());
+    make_test_db(&config.envelope_db_path())
+        .execute("UPDATE messages SET summary=NULL WHERE ROWID=1", [])
+        .expect("force preview from EMLX");
+    let email = "Message-ID: <msg1@mail>\nContent-Type: text/plain\n\nOTHER ACCOUNT";
+    let original = seed_emlx_in_account(&config, "account-b", "INBOX", 1, email);
+    let alias = seed_emlx_in_account(&config, "account-a", "INBOX", 1, "");
+    std::fs::remove_file(&alias).expect("remove placeholder");
+    std::fs::hard_link(original, &alias).expect("link");
+    let run = |cmd: &[&str]| {
+        let mut args = vec!["--scope-account", "Personal Gmail"];
+        args.extend_from_slice(cmd);
+        let output = accounts_cli(home.path(), &args);
+        assert!(output.status.success(), "{output:?}");
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("OTHER ACCOUNT"));
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).expect("result")
+    };
+    let message = run(&["get-message", "--message-id", "1"]);
+    assert_eq!(message["outcome"], "partial");
+    assert!(message["message"]["body"].is_null());
+    let preview = run(&[
+        "search",
+        "--subject-query",
+        "Review",
+        "--include-body-preview",
+    ]);
+    assert_eq!(preview["messages"][0]["id"], "1");
+    assert!(preview["messages"][0]["body_preview"].is_null());
+}

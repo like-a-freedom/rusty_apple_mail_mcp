@@ -972,4 +972,18 @@ Hello, World!
         let result = resolve_attachment_payload(candidate, &[], true);
         std::assert_matches!(result, Err(MailMcpError::Validation(_)));
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn external_attachment_with_another_name_outside_the_tree_is_unavailable() {
+        let home = TempDir::new().expect("home");
+        let dir = home.path().join("INBOX.mbox/Attachments/1/1");
+        fs::create_dir_all(&dir).expect("attachments");
+        let outside = home.path().join("outside");
+        fs::write(&outside, b"other").expect("write fixture");
+        fs::hard_link(&outside, dir.join("notes.txt")).expect("link");
+        let emlx = home.path().join("INBOX.mbox/Messages/1.emlx");
+        let files = external_files(&emlx).expect("scan");
+        assert!(!files.contains_key("notes.txt"));
+    }
 }
