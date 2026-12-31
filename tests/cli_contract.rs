@@ -1388,6 +1388,7 @@ mod mcp_stdio {
         child: Child,
         output: std::sync::mpsc::Receiver<String>,
         _home: TempDir,
+        last_id: u64,
     }
 
     impl Drop for Session {
@@ -1421,6 +1422,7 @@ mod mcp_stdio {
                 child,
                 output,
                 _home: home,
+                last_id: 0,
             }
         }
 
@@ -1430,17 +1432,62 @@ mod mcp_stdio {
                 "io.modelcontextprotocol/clientInfo":{"name":"contract","version":"1"},
                 "io.modelcontextprotocol/clientCapabilities":{}
             });
-            let request = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params});
+            self.exchange(method, params)
+        }
+
+        fn exchange(&mut self, method: &str, params: Value) -> Value {
+            self.last_id += 1;
+            let request =
+                json!({"jsonrpc":"2.0","id":self.last_id,"method":method,"params":params});
             writeln!(self.child.stdin.as_mut().expect("stdin"), "{request}").expect("write");
             let line = self
                 .output
                 .recv_timeout(std::time::Duration::from_secs(10))
                 .expect("timely MCP response");
             let reply: Value = serde_json::from_str(&line).expect("JSON-RPC");
-            assert_eq!(reply["id"], 1);
+            assert_eq!(reply["id"], self.last_id);
             assert_eq!(reply["jsonrpc"], "2.0");
             reply
         }
+    }
+
+    #[test]
+    fn version_errors_and_legacy_handshake_are_interoperable() {
+        let mut server = Session::start();
+        let reply = server.exchange(
+            "server/discover",
+            json!({"_meta":{
+                "io.modelcontextprotocol/protocolVersion":"2099-01-01",
+                "io.modelcontextprotocol/clientInfo":{"name":"contract","version":"1"},
+                "io.modelcontextprotocol/clientCapabilities":{}
+            }}),
+        );
+        assert_eq!(reply["error"]["code"], -32022);
+        assert!(
+            reply["error"]["data"]["supported"]
+                .as_array()
+                .expect("versions")
+                .contains(&json!("2026-07-28"))
+        );
+        let mut legacy = Session::start();
+        let hello = legacy.exchange(
+            "initialize",
+            json!({
+                "protocolVersion":"2025-11-25","capabilities":{},
+                "clientInfo":{"name":"legacy","version":"1"}
+            }),
+        );
+        assert_eq!(hello["result"]["protocolVersion"], "2025-11-25");
+        let ready = json!({"jsonrpc":"2.0","method":"notifications/initialized"});
+        writeln!(legacy.child.stdin.as_mut().expect("stdin"), "{ready}").expect("notify");
+        let tools = legacy.exchange("tools/list", json!({}));
+        assert_eq!(
+            tools["result"]["tools"]
+                .as_array()
+                .expect("legacy tools")
+                .len(),
+            4
+        );
     }
 
     #[test]
@@ -1477,6 +1524,9 @@ mod mcp_stdio {
         let mut server = Session::start();
         for args in [
             json!({"name":"get_message","arguments":{"message_id":"99999"}}),
+            json!({"name":"get_message","arguments":{"message_id":"1", "limit":0}}),
+            json!({"name":"search_messages","arguments":{"subject_query":"Q3", "searchText":"bad"}}),
+            json!({"name":"search_messages","arguments":{"mailbox":"  "}}),
             json!({"name":"search_messages","arguments":{"limit":0,"sender":"alice"}}),
         ] {
             let reply = server.request("tools/call", args);
@@ -1590,4 +1640,108 @@ fn message_content_switches_accept_explicit_false_and_bare_flags() {
     ]);
     assert!(meta["message"]["body"].is_null());
     assert!(meta["window"].is_null());
+}
+
+fn assert_failure(args: &[&str], code: i32, kind: &str) {
+    let (home, directory, version) = seed_mail();
+    let out = cli()
+        .args(["--mail-directory", &directory, "--mail-version", &version])
+        .args(args)
+        .env("HOME", home.path())
+        .env_remove("APPLE_MAIL_ACCOUNT")
+        .output()
+        .expect("cli");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(code), "{stderr}");
+    assert!(out.stdout.is_empty());
+    let last = stderr.lines().last().expect("error line");
+    let err: serde_json::Value = serde_json::from_str(last).expect("JSON error");
+    assert_eq!(err["error_kind"], kind, "{stderr}");
+    assert_eq!(err["status"], "error");
+}
+
+#[test]
+fn syntax_errors_obey_the_process_contract() {
+    assert_failure(&["search", "--subject-match", "BAD"], 2, "usage_error");
+    assert_failure(&["get-message", "--unknown"], 2, "usage_error");
+}
+
+#[test]
+fn attachment_errors_identify_the_invalid_parameter() {
+    for id in ["broken", "2:0"] {
+        assert_failure(
+            &["get-attachment", "--message-id", "1", "--attachment-id", id],
+            2,
+            "bad_attachment_id",
+        );
+    }
+}
+
+#[test]
+fn unavailable_body_is_an_io_failure() {
+    assert_failure(
+        &[
+            "get-attachment",
+            "--message-id",
+            "2",
+            "--attachment-id",
+            "2:0",
+        ],
+        1,
+        "io_failure",
+    );
+}
+
+#[test]
+fn echoed_user_values_cannot_change_error_kind() {
+    assert_failure(
+        &["search", "--account", "limit must be fixed"],
+        2,
+        "account_filter_invalid",
+    );
+    assert_failure(&["search", "--date-from", "Account filter"], 2, "bad_date");
+}
+
+#[test]
+fn content_limit_of_zero_is_rejected_before_io() {
+    assert_failure(
+        &["get-message", "--message-id", "1", "--limit", "0"],
+        2,
+        "bad_limit",
+    );
+    assert_failure(
+        &[
+            "get-attachment",
+            "--message-id",
+            "1",
+            "--attachment-id",
+            "1:0",
+            "--limit",
+            "0",
+        ],
+        2,
+        "bad_limit",
+    );
+}
+
+#[test]
+fn version_cannot_escape_the_configured_mail_directory() {
+    let (home, directory, _) = seed_mail();
+    for version in [format!("{directory}/V10"), "V10/../V10".into(), ".".into()] {
+        let out = cli()
+            .args([
+                "--mail-directory",
+                &directory,
+                "--mail-version",
+                &version,
+                "list-accounts",
+            ])
+            .env("HOME", home.path())
+            .env_remove("APPLE_MAIL_ACCOUNT")
+            .output()
+            .expect("cli");
+        assert_eq!(out.status.code(), Some(5));
+        assert!(out.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("config_error"));
+    }
 }

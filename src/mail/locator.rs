@@ -434,7 +434,7 @@ fn file_name_candidates(candidate_id: &str) -> [String; 2] {
 fn matches_candidate(file_name: &str, candidate_ids: &[String]) -> bool {
     candidate_ids.iter().any(|candidate_id| {
         let [emlx, partial] = file_name_candidates(candidate_id);
-        file_name == emlx || file_name == partial
+        file_name.eq_ignore_ascii_case(&emlx) || file_name.eq_ignore_ascii_case(&partial)
     })
 }
 
@@ -493,7 +493,10 @@ fn hashed_data_bucket_segments(candidate_id: &str) -> Option<Vec<String>> {
 }
 
 fn complete_sibling(path: &Path) -> Option<PathBuf> {
-    let stem = path.file_name()?.to_str()?.strip_suffix(".partial.emlx")?;
+    if !is_partial(path) {
+        return None;
+    }
+    let stem = super::parser::emlx_message_storage_id(path)?;
     Some(path.with_file_name(format!("{stem}.emlx")))
 }
 
@@ -513,7 +516,11 @@ fn build_mailbox_index(mailbox_dir: &Path) -> std::io::Result<MailboxIndex> {
         {
             continue;
         }
-        if entry.path().extension().is_some_and(|ext| ext == "emlx") {
+        if entry
+            .path()
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("emlx"))
+        {
             index.header_candidates.push(entry.into_path());
         }
     }
@@ -533,8 +540,9 @@ fn build_mailbox_index(mailbox_dir: &Path) -> std::io::Result<MailboxIndex> {
 }
 
 fn is_partial(path: &Path) -> bool {
-    path.file_name()
-        .is_some_and(|name| name.as_encoded_bytes().ends_with(b".partial.emlx"))
+    path.file_stem()
+        .and_then(|stem| Path::new(stem).extension())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("partial"))
 }
 
 fn ensure_mailbox_headers(index: &mut MailboxIndex) -> std::io::Result<()> {
@@ -1534,5 +1542,27 @@ mod tests {
         assert_eq!(lookup(), Some(partial));
         fs::write(&full, content).expect("sync");
         assert_eq!(lookup(), Some(full));
+    }
+    #[test]
+    fn mixed_case_extensions_participate_in_header_matching() {
+        let home = TempDir::new().expect("home");
+        let dir = home.path().join("V10/a/INBOX.mbox/Messages");
+        fs::create_dir_all(&dir).expect("mailbox");
+        let registry = test_registry();
+        let locator = EmlxLocator::new(&registry);
+        let full = dir.join("7.EMLX");
+        fs::write(dir.join("1.emlx"), "1\n\n").expect("headerless");
+        fs::write(&full, "24\nMessage-ID: <one@mail>\n\n").expect("full");
+        assert_eq!(
+            locator.locate_emlx_with_hints(
+                home.path(),
+                "V10",
+                "imap://a/INBOX",
+                1,
+                &[],
+                Some("one@mail")
+            ),
+            Some(full)
+        );
     }
 }

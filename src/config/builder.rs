@@ -9,6 +9,16 @@ use super::parser::{MailConfigOverrides, parse_account_selectors};
 use super::paths::{default_mail_directory, normalize_mail_directory};
 use super::yaml_config::YamlConfig;
 
+fn env_text(key: &str) -> Result<Option<String>, MailMcpError> {
+    std::env::var_os(key)
+        .map(|value| {
+            value
+                .into_string()
+                .map_err(|_| MailMcpError::Config(format!("{key} must be valid UTF-8")))
+        })
+        .transpose()
+}
+
 /// Builder for MailConfig with automatic env var and default resolution.
 #[derive(Debug, Default)]
 pub struct MailConfigBuilder {
@@ -60,8 +70,7 @@ impl MailConfigBuilder {
 
         let mail_version = match self.mail_version {
             Some(v) => v,
-            None => std::env::var("APPLE_MAIL_VERSION")
-                .ok()
+            None => env_text("APPLE_MAIL_VERSION")?
                 .or(yaml.apple_mail_version)
                 .unwrap_or_else(|| "V10".to_string()),
         };
@@ -69,13 +78,7 @@ impl MailConfigBuilder {
         let account_selectors: Vec<String> = match self.allowed_accounts {
             Some(accounts) => accounts,
             None => {
-                let from_env = std::env::var_os("APPLE_MAIL_ACCOUNT")
-                    .map(|value| {
-                        value.into_string().map_err(|_| {
-                            MailMcpError::Config("APPLE_MAIL_ACCOUNT must be valid UTF-8".into())
-                        })
-                    })
-                    .transpose()?;
+                let from_env = env_text("APPLE_MAIL_ACCOUNT")?;
                 let from_yaml = yaml.apple_mail_account;
                 let raw = from_env.as_deref().or(from_yaml.as_deref());
                 parse_account_selectors(raw)?
@@ -95,11 +98,10 @@ impl MailConfigBuilder {
         let allowed_account_ids = if account_selectors.is_empty() {
             None
         } else {
-            Some(
-                crate::accounts::resolve_account_selectors(&account_selectors, &account_metadata)?
-                    .into_iter()
-                    .collect(),
-            )
+            Some(crate::accounts::resolve_account_selectors(
+                &account_selectors,
+                &account_metadata,
+            )?)
         };
 
         MailConfig::new(

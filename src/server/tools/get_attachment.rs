@@ -23,8 +23,9 @@ pub struct GetAttachmentParams {
     /// Byte offset for content window continuation. Use 0 for the initial call.
     #[serde(default)]
     pub offset: usize,
-    /// Maximum bytes per content window (default 8192, max 65536).
+    /// Target bytes per window (default 8192, capped at 65536). A UTF-8 character is never split.
     #[serde(default = "default_window_limit")]
+    #[schemars(range(min = 1))]
     pub limit: usize,
     /// Source revision from a previous window. Pass to continue from where you left off.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -118,6 +119,7 @@ pub fn get_attachment_content_with_conn(
     locator: &EmlxLocator<'_>,
     params: GetAttachmentParams,
 ) -> Result<GetAttachmentResponse, MailMcpError> {
+    crate::server::content_delivery::validate_limit(params.limit)?;
     let key = attachment_key(&params)?;
     let (attachment, revision) = read_attachment(config, repo, locator, key)?;
     let result = GetAttachmentResult {

@@ -9,6 +9,14 @@ All notable changes to this project are documented in this file.
 - Check account and mailbox provenance on every local message and preview lookup, including cached paths. Withhold conflicting or ambiguous external attachments.
 - Treat malformed configuration, unknown YAML keys and explicit empty account selectors as startup errors. Canonical account IDs are case-sensitive.
 
+### Fixed
+
+- Read search previews and counts from the same SQLite snapshot as the page. Read requested recipients together with message metadata, including drafts.
+- Refresh stale file matches after synchronization. Prefer complete downloads and skip saved attachments and nested mailboxes when locating a message.
+- Match mailbox filters literally and restrict participant matches to To and CC. Reject blank filters, inverted date ranges and zero content limits.
+- Return a JSON error for invalid CLI syntax and distinguish invalid attachment IDs, missing local files and retryable database locks.
+- Accept explicit false values for `get-message --include-body` and `--include-attachments-summary`. Body-only requests skip external attachment lookup.
+
 ### Changed
 
 - MCP clients should check `isError` for invalid tool arguments and missing requested resources. Malformed requests, unknown tools and server failures remain JSON-RPC errors. Stdio accepts up to eight concurrent tool calls and 64 starts per second.

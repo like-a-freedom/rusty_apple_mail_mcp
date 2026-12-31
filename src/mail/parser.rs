@@ -314,10 +314,14 @@ fn external_attachments_message_dir(emlx_path: &Path) -> Option<PathBuf> {
 }
 
 pub(super) fn emlx_message_storage_id(emlx_path: &Path) -> Option<&str> {
-    let name = emlx_path.file_name()?.to_str()?;
-    let stem = name
-        .strip_suffix(".partial.emlx")
-        .or_else(|| name.strip_suffix(".emlx"))?;
+    if !emlx_path.extension()?.eq_ignore_ascii_case("emlx") {
+        return None;
+    }
+    let base = emlx_path.file_stem()?.to_str()?;
+    let stem = match base.rsplit_once('.') {
+        Some((stem, ext)) if ext.eq_ignore_ascii_case("partial") => stem,
+        _ => base,
+    };
     (!stem.is_empty() && stem != "." && stem != "..").then_some(stem)
 }
 

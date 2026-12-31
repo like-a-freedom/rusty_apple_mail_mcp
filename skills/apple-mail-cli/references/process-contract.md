@@ -5,9 +5,10 @@ exit codes fit together.
 
 ## Streams
 
-A successful command writes one JSON document to stdout and exits `0`. A failed command writes
+A successful mail command writes one JSON document to stdout and exits `0`. A failed command writes
 nothing to stdout, writes diagnostics to stderr, and writes a structured JSON error as the final
-stderr line.
+stderr line. Syntax errors also return JSON with `usage_error` and exit 2. Help and version
+requests still print plain text.
 
 Done when: you parse stdout only for a successful command, and the last stderr line for a failed
 one.
@@ -32,7 +33,9 @@ Done when: you branch on the category instead of treating every non-zero exit as
 A structured error carries `error_kind`, `message`, and `guidance`.
 
 - Fix bad parameters directly when the kind says the arguments are wrong. `bad_limit` covers a
-  `--limit` outside 1–100, including `0`. `usage_error` covers `--subject-match literal` with a
+  search limit outside 1–100 or a zero content limit. Message and attachment windows
+  default to 8192 bytes and cap the target at 65536. A small window can expand to fit
+  one complete UTF-8 character. `usage_error` covers `--subject-match literal` with a
   missing, empty, or whitespace-only `--subject-query`: literal matching never falls back to tokens.
 - `total_matches` appears only when you passed `--include-total`. It counts matching index rows, not
   returned messages or bodies, so a Page can hold fewer rows than the count.
@@ -42,6 +45,7 @@ A structured error carries `error_kind`, `message`, and `guidance`.
 - A malformed, unreadable or unknown-key `config.yaml` stops mail commands with `config_error`
   and exit 5. Check the file beside the executable first, then the home configuration.
   Set a nonempty `apple_mail_account` when scoping. Null and blank values are rejected.
+- Set `--mail-version` to a single directory name such as `V10`. Put the parent path in `--mail-directory`.
 - For `io_failure` while reading an attachment, check access to the file and sibling directories, then check local Mail sync.
 - Retry a database lock after a delay. A SQLite open failure can also surface as
   `internal_error`. Check the exact path and read permissions before retrying.

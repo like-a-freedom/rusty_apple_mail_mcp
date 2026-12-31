@@ -113,7 +113,7 @@ pub struct GetMessageArgs {
     /// Byte offset for content window continuation
     #[arg(long, default_value = "0")]
     pub offset: usize,
-    /// Maximum bytes per content window (max 65536)
+    /// Target bytes per content window (positive, capped at 65536)
     #[arg(long, default_value_t = crate::server::content_delivery::DEFAULT_WINDOW_BYTES)]
     pub limit: usize,
     /// Source revision from a previous content window
@@ -133,7 +133,7 @@ pub struct GetAttachmentArgs {
     /// Byte offset for content window continuation
     #[arg(long, default_value = "0")]
     pub offset: usize,
-    /// Maximum bytes per content window (max 65536)
+    /// Target bytes per content window (positive, capped at 65536)
     #[arg(long, default_value_t = crate::server::content_delivery::DEFAULT_WINDOW_BYTES)]
     pub limit: usize,
     /// Source revision from a previous content window
@@ -231,6 +231,11 @@ where
 pub fn parse() -> ParsedCli {
     match try_parse(std::env::args_os()) {
         Ok(parsed) => parsed,
+        Err(err) if err.use_stderr() => {
+            let error = crate::error::MailMcpError::Validation(err.to_string());
+            let _ = execution::write_error(&error);
+            std::process::exit(i32::from(execution::exit_code::USAGE));
+        }
         Err(err) => err.exit(),
     }
 }

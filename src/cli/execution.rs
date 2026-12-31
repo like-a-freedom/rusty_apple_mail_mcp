@@ -29,7 +29,12 @@ pub mod exit_code {
 impl From<&MailMcpError> for u8 {
     fn from(err: &MailMcpError) -> Self {
         match err {
-            MailMcpError::Validation(_) => exit_code::USAGE,
+            MailMcpError::Validation(_) => match crate::error::ErrorKind::from(err) {
+                crate::error::ErrorKind::IoFailure | crate::error::ErrorKind::InternalError => {
+                    exit_code::INTERNAL
+                }
+                _ => exit_code::USAGE,
+            },
             MailMcpError::MessageNotFound { .. } | MailMcpError::AttachmentNotFound { .. } => {
                 exit_code::NOT_FOUND
             }

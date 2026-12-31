@@ -13,6 +13,12 @@ pub const DEFAULT_WINDOW_BYTES: usize = 8192;
 /// Maximum window size in bytes.
 pub const MAX_WINDOW_BYTES: usize = 65536;
 
+pub(crate) fn validate_limit(limit: usize) -> Result<(), crate::error::MailMcpError> {
+    (limit > 0).ok_or_else(|| crate::error::MailMcpError::Validation(
+        format!("Content limit must be positive. Use {DEFAULT_WINDOW_BYTES} bytes for the default window.")
+    ))
+}
+
 /// A Content Window — a bounded slice of Canonical normalized content.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 #[must_use]
@@ -43,13 +49,10 @@ pub(crate) fn check_revision(
     source_revision: &str,
     expected_revision: &str,
 ) -> Result<(), DeliveryError> {
-    if source_revision != expected_revision {
-        return Err(DeliveryError::RevisionMismatch {
-            expected: expected_revision.to_string(),
-            got: source_revision.to_string(),
-        });
-    }
-    Ok(())
+    (source_revision == expected_revision).ok_or_else(|| DeliveryError::RevisionMismatch {
+        expected: expected_revision.to_owned(),
+        got: source_revision.to_owned(),
+    })
 }
 
 /// Slice canonical normalized content into a bounded Window.

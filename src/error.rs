@@ -54,38 +54,39 @@ impl From<&MailMcpError> for ErrorKind {
     }
 }
 
-/// Classify a validation failure from its message.
-///
-/// The families are listed in the order they are checked. Only a message that
-/// is genuinely shaped like a bad request may fall through to
-/// [`ErrorKind::UsageError`]; every operational condition has its own branch,
-/// so the guidance an agent receives matches the condition it hit.
+// Match only the fixed diagnostic prefix. User-supplied values can contain
+// another parameter name or even the text of another error.
 fn classify_validation(msg: &str) -> ErrorKind {
-    if msg.contains("At least one filter") || msg.contains("at least one filter") {
+    let starts = |prefixes: &[&str]| prefixes.iter().any(|prefix| msg.starts_with(prefix));
+    if starts(&["At least one filter", "at least one filter"]) {
         ErrorKind::MissingFilter
-    } else if msg.contains("limit must be") || msg.contains("limit must") {
+    } else if starts(&["limit must", "Content limit must"]) {
         ErrorKind::BadLimit
-    } else if msg.contains("Account filter") {
+    } else if msg.starts_with("Account filter") {
         ErrorKind::AccountFilterInvalid
-    } else if msg.contains("body file not found") {
+    } else if msg.starts_with("Message body file not found") {
         ErrorKind::IoFailure
-    } else if msg.contains("Failed to parse message body file")
-        || msg.contains("too large to read into memory")
-        || msg.contains("Attachment content is unavailable")
-        || msg.contains("unexpected error:")
+    } else if starts(&[
+        "Failed to parse message body file",
+        "Attachment content is unavailable",
+        "unexpected error:",
+    ]) || (msg.starts_with("File ") && msg.contains("too large to read into memory"))
     {
         ErrorKind::InternalError
-    } else if msg.contains("Source revision mismatch")
-        || msg.contains("is out of bounds")
-        || msg.contains("not on a valid UTF-8 character boundary")
-    {
-        ErrorKind::UsageError
-    } else if msg.contains("date") || msg.contains("YYYY-MM-DD") {
+    } else if starts(&["Invalid date_", "invalid date_", "date_from ", "date_to "]) {
         ErrorKind::BadDate
-    } else if msg.contains("message_id") || msg.contains("message id") {
-        ErrorKind::BadMessageId
-    } else if msg.contains("attachment_id") || msg.contains("attachment id") {
+    } else if starts(&[
+        "Invalid attachment_id",
+        "attachment_id ",
+        "could not parse attachment_id",
+    ]) {
         ErrorKind::BadAttachmentId
+    } else if starts(&[
+        "Invalid message_id",
+        "message_id ",
+        "could not parse message_id",
+    ]) {
+        ErrorKind::BadMessageId
     } else {
         ErrorKind::UsageError
     }
@@ -125,9 +126,11 @@ fn guidance_for(err: &MailMcpError, kind: &ErrorKind) -> String {
              --sender, --participant, --account, or --mailbox."
                 .to_string()
         }
-        ErrorKind::BadLimit => "Use --limit between 1 and 100; use --offset to paginate.".to_string(),
+        ErrorKind::BadLimit if err.to_string().starts_with("Content limit") =>
+            "Use a positive byte limit up to 65536. Continue with the returned offset and revision.".into(),
+        ErrorKind::BadLimit => "Use --limit between 1 and 100 and --offset to paginate.".to_string(),
         ErrorKind::BadDate => {
-            "Use YYYY-MM-DD format for --date-from and --date-to.".to_string()
+            "Use YYYY-MM-DD and keep --date-from on or before --date-to.".to_string()
         }
         ErrorKind::BadMessageId => {
             "Use messages[].id from search output.".to_string()

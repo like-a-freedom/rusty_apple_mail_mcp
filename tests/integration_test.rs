@@ -974,7 +974,7 @@ fn filesystem_store_resolves_attachments_from_the_index() {
     // process-wide environment variables while other tests are running.
     if std::env::var_os("MAIL_STORE_TEST_CHILD").is_none() {
         let home = tempfile::tempdir().unwrap();
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
                 "filesystem_store_resolves_attachments_from_the_index",
@@ -982,9 +982,9 @@ fn filesystem_store_resolves_attachments_from_the_index() {
             .env_clear()
             .env("HOME", home.path())
             .env("MAIL_STORE_TEST_CHILD", "1")
-            .status()
-            .unwrap();
-        assert!(status.success());
+            .output()
+            .expect("run isolated attachment test");
+        assert!(output.status.success(), "{output:?}");
         return;
     }
     let (_home, config) = make_test_config();
