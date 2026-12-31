@@ -10,7 +10,7 @@ use schemars::JsonSchema;
 use serde::Serialize;
 
 /// Explicit completed outcome for every non-error response.
-/// Errors are native rmcp errors, not successful response bodies.
+/// The MCP adapter reports correctable execution failures separately with isError.
 /// See ADR-0008.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -19,7 +19,7 @@ pub enum ResponseOutcome {
     Success,
     /// Data is valid but continuation or a declared extraction limitation remains.
     Partial,
-    /// A search/discovery request was processed but its corpus was empty.
+    /// A search/discovery request was processed but the requested page was empty.
     NotFound,
 }
 
@@ -31,6 +31,7 @@ pub use get_message::{GetMessageParams, GetMessageResponse, get_message, get_mes
 pub use list_accounts::{
     ListAccountsParams, ListAccountsResponse, list_accounts, list_accounts_with_conn,
 };
+pub(crate) use search_messages::search_index;
 pub use search_messages::{
     SearchMessagesInput, SearchMessagesOutput, SearchMessagesParams, SearchMessagesResponse,
     search_messages, search_messages_async, search_messages_with_options,

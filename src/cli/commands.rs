@@ -3,26 +3,17 @@
 use crate::config::MailConfig;
 use crate::db::{SqliteMailRepository, SubjectMatch};
 use crate::error::MailMcpError;
-use crate::mail::{CacheRegistry, EmlxLocator, FilesystemAttachmentStore};
+use crate::mail::{CacheRegistry, EmlxLocator};
 use crate::server::tools::{
     GetAttachmentParams, GetAttachmentResponse, GetMessageParams, GetMessageResponse,
     ListAccountsParams, ListAccountsResponse, SearchMessagesOutput, SearchMessagesParams,
     SearchMessagesResponse,
 };
 use crate::server::tools::{
-    get_attachment_content as server_get_attachment, get_message as server_get_message,
-    list_accounts as server_list_accounts,
+    get_attachment_content_with_conn as server_get_attachment,
+    get_message_with_conn as server_get_message, list_accounts_with_conn as server_list_accounts,
     search_messages_with_options_sync as server_search_messages,
 };
-
-fn open_repo_store(
-    config: &MailConfig,
-) -> Result<(SqliteMailRepository, FilesystemAttachmentStore), MailMcpError> {
-    let db_path = config.envelope_db_path();
-    let repo = SqliteMailRepository::new(&db_path)?;
-    let store = FilesystemAttachmentStore::new(&config.mail_directory);
-    Ok((repo, store))
-}
 
 /// Execute list_accounts command.
 pub fn list_accounts(
@@ -30,10 +21,8 @@ pub fn list_accounts(
     include_mailboxes: bool,
 ) -> Result<ListAccountsResponse, MailMcpError> {
     let params = ListAccountsParams { include_mailboxes };
-    let (repo, store) = open_repo_store(config)?;
-    let registry = CacheRegistry::new();
-    let locator = EmlxLocator::new(&registry);
-    server_list_accounts(&repo, &store, config, &locator, params)
+    let repo = SqliteMailRepository::new(config.envelope_db_path())?;
+    server_list_accounts(config, &repo, params)
 }
 
 /// Execute search_messages command.
@@ -65,29 +54,6 @@ pub fn search_messages_with_options(
     args: super::SearchArgs,
     options: super::SearchBinaryOptions,
 ) -> Result<SearchMessagesOutput, MailMcpError> {
-    let has_any_filter = args.subject_query.is_some()
-        || args.date_from.is_some()
-        || args.date_to.is_some()
-        || args.sender.is_some()
-        || args.participant.is_some()
-        || args.account.is_some()
-        || args.mailbox.is_some();
-
-    if !has_any_filter {
-        return Err(MailMcpError::Validation(
-            "At least one filter must be provided: --subject-query, --date-from, --date-to, \
-             --sender, --participant, --account, or --mailbox."
-                .to_string(),
-        ));
-    }
-
-    if !(1..=100).contains(&args.limit) {
-        return Err(MailMcpError::Validation(format!(
-            "limit must be between 1 and 100, got {}; use --offset to paginate beyond 100 results",
-            args.limit
-        )));
-    }
-
     let params = SearchMessagesParams {
         subject_query: args.subject_query,
         date_from: args.date_from,
@@ -117,10 +83,10 @@ pub fn get_message(
         limit: args.limit,
         source_revision: args.source_revision,
     };
-    let (repo, store) = open_repo_store(config)?;
+    let repo = SqliteMailRepository::new(config.envelope_db_path())?;
     let registry = CacheRegistry::new();
     let locator = EmlxLocator::new(&registry);
-    server_get_message(&repo, &store, config, &locator, params)
+    server_get_message(config, &repo, &locator, params)
 }
 
 /// Execute get_attachment command.
@@ -135,10 +101,10 @@ pub fn get_attachment(
         limit: args.limit,
         source_revision: args.source_revision,
     };
-    let (repo, store) = open_repo_store(config)?;
+    let repo = SqliteMailRepository::new(config.envelope_db_path())?;
     let registry = CacheRegistry::new();
     let locator = EmlxLocator::new(&registry);
-    server_get_attachment(&repo, &store, config, &locator, params)
+    server_get_attachment(config, &repo, &locator, params)
 }
 
 #[cfg(test)]

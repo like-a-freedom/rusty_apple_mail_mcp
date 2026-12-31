@@ -130,22 +130,22 @@ fn guidance_for(err: &MailMcpError, kind: &ErrorKind) -> String {
             "Use YYYY-MM-DD format for --date-from and --date-to.".to_string()
         }
         ErrorKind::BadMessageId => {
-            "Use the id field from list_accounts or search_messages output.".to_string()
+            "Use messages[].id from search output.".to_string()
         }
         ErrorKind::BadAttachmentId => {
-            "Use the attachment_id field from get_message output.".to_string()
+            "Use message.attachments[].id from get-message output.".to_string()
         }
         ErrorKind::AccountFilterInvalid => {
             "The account filter did not match any known account or is outside the configured scope. \
-             Use list_accounts to see available account names, emails, or IDs."
+             Use a canonical account ID from list-accounts."
                 .to_string()
         }
         ErrorKind::UsageError => "Fix the request parameters and retry.".to_string(),
         ErrorKind::MessageNotFound => {
-            format!("{err}\nUse search_messages or list_accounts to find valid message IDs.")
+            format!("{err}\nUse search to find valid message IDs.")
         }
         ErrorKind::AttachmentNotFound => {
-            format!("{err}\nUse get_message to list valid attachment IDs for a message.")
+            format!("{err}\nUse get-message to list valid attachment IDs for a message.")
         }
         ErrorKind::DatabaseNotFound => {
             "Ensure Apple Mail is configured with at least one email account, \
@@ -166,7 +166,6 @@ fn guidance_for(err: &MailMcpError, kind: &ErrorKind) -> String {
 
 /// All recoverable errors produced by the Apple Mail MCP server.
 #[derive(Debug, Error)]
-#[allow(dead_code)]
 pub enum MailMcpError {
     #[error(
         "Envelope Index database not found at: {path}. \
@@ -437,7 +436,7 @@ mod tests {
     fn error_kind_account_filter_invalid() {
         let err = MailMcpError::Validation(
             "Account filter \"NoSuchAccount\" did not match any available account. \
-             Use list_accounts to see available account names, emails, or IDs."
+             Use a canonical account ID from list-accounts."
                 .to_string(),
         );
         assert_eq!(ErrorKind::from(&err), ErrorKind::AccountFilterInvalid);
@@ -527,12 +526,12 @@ mod tests {
     fn guidance_for_account_filter_invalid_points_at_list_accounts() {
         let err = MailMcpError::Validation(
             "Account filter \"Gmail\" did not match any available account. \
-             Use list_accounts to see available account names, emails, or IDs."
+             Use a canonical account ID from list-accounts."
                 .to_string(),
         );
         let envelope = CliErrorResponse::from_error(&err);
         let json = serde_json::to_value(&envelope).unwrap();
         assert_eq!(json["error_kind"], "account_filter_invalid");
-        assert!(json["guidance"].as_str().unwrap().contains("list_accounts"));
+        assert!(json["guidance"].as_str().unwrap().contains("list-accounts"));
     }
 }

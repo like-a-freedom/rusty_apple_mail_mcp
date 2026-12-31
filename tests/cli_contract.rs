@@ -1354,3 +1354,126 @@ fn get_message_when_only_another_account_has_the_file_then_withholds_content() {
     assert_eq!(value["outcome"], "partial");
     assert!(value["message"]["body"].is_null());
 }
+
+#[test]
+fn canonical_filter_works_without_accounts_database() {
+    let (home, directory, version) = seed_mail();
+    let output = cli()
+        .env("HOME", home.path())
+        .env_remove("APPLE_MAIL_ACCOUNT")
+        .args([
+            "--mail-directory",
+            &directory,
+            "--mail-version",
+            &version,
+            "search",
+            "--account",
+            "imap://account-a",
+            "--include-total",
+        ])
+        .output()
+        .expect("search");
+    let page: serde_json::Value = serde_json::from_slice(&output.stdout).expect("search page");
+    assert_eq!(page["total_matches"], 1);
+    assert_eq!(page["messages"][0]["id"], "1");
+}
+
+mod mcp_stdio {
+    use super::*;
+    use serde_json::{Value, json};
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Child, ChildStdout, Stdio};
+
+    struct Session {
+        child: Child,
+        output: BufReader<ChildStdout>,
+        _home: TempDir,
+    }
+
+    impl Drop for Session {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    impl Session {
+        fn start() -> Self {
+            let (home, directory, version) = seed_mail();
+            let mut child = cli()
+                .env_clear()
+                .env("HOME", home.path())
+                .args(["--mail-directory", &directory, "--mail-version", &version])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .expect("MCP process");
+            let output = BufReader::new(child.stdout.take().expect("stdout"));
+            Self {
+                child,
+                output,
+                _home: home,
+            }
+        }
+
+        fn request(&mut self, method: &str, mut params: Value) -> Value {
+            params["_meta"] = json!({
+                "io.modelcontextprotocol/protocolVersion":"2026-07-28",
+                "io.modelcontextprotocol/clientInfo":{"name":"contract","version":"1"},
+                "io.modelcontextprotocol/clientCapabilities":{}
+            });
+            let request = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params});
+            writeln!(self.child.stdin.as_mut().expect("stdin"), "{request}").expect("write");
+            let mut line = String::new();
+            self.output.read_line(&mut line).expect("read");
+            let reply: Value = serde_json::from_str(&line).expect("JSON-RPC");
+            assert_eq!(reply["id"], 1);
+            assert_eq!(reply["jsonrpc"], "2.0");
+            reply
+        }
+    }
+
+    #[test]
+    fn discovery_and_search_work_without_initialize() {
+        let mut server = Session::start();
+        let reply = server.request("server/discover", json!({}));
+        assert!(
+            reply["result"]["supportedVersions"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("2026-07-28"))
+        );
+        let list = server.request("tools/list", json!({}));
+        let tools = list["result"]["tools"].as_array().expect("tools");
+        assert_eq!(tools.len(), 4);
+        for tool in tools {
+            assert_eq!(tool["annotations"]["readOnlyHint"], true);
+            assert_eq!(tool["inputSchema"]["additionalProperties"], false);
+            assert_eq!(tool["outputSchema"]["type"], "object");
+        }
+        let reply=server.request("tools/call",json!({"name":"search_messages","arguments":{"subject_query":"Q3","include_total":true}}));
+        let result = &reply["result"];
+        assert_eq!(result["resultType"], "complete");
+        assert_eq!(result["structuredContent"]["total_matches"], 1);
+        let text = result["content"][0]["text"].as_str().expect("text");
+        assert_eq!(
+            serde_json::from_str::<Value>(text).unwrap(),
+            result["structuredContent"]
+        );
+    }
+
+    #[test]
+    fn direct_calls_separate_protocol_and_execution_errors() {
+        let mut server = Session::start();
+        for args in [
+            json!({"name":"get_message","arguments":{"message_id":"99999"}}),
+            json!({"name":"search_messages","arguments":{"limit":0,"sender":"alice"}}),
+        ] {
+            let reply = server.request("tools/call", args);
+            assert_eq!(reply["result"]["isError"], true, "{reply}");
+            assert!(reply.get("error").is_none());
+        }
+        let reply = server.request("tools/call", json!({"name":"unknown","arguments":{}}));
+        assert_eq!(reply["error"]["code"], -32600);
+    }
+}

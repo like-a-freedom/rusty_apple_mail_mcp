@@ -37,11 +37,7 @@ WORKFLOW for any task:
 - **Every change must compile cleanly:** `cargo check && cargo clippy --all-targets --all-features -- -D warnings`
 - **Preserve behavior.** Refactoring must not change observable output or semantics.
 - **Always use `#[serde(deny_unknown_fields)]` on all tool param structs** so the JSON Schema shows `additionalProperties: false` — unknown fields are caught by serde, not silently ignored.
-- **Map ALL errors to native rmcp error types** via `From<MailMcpError> for McpError` in `error.rs`:
-  - `Validation(msg)` → `McpError::invalid_params(msg)` — tool input validation failures
-  - `MessageNotFound` / `AttachmentNotFound` → `McpError::invalid_params(...)` — resource not found
-  - Everything else → `McpError::internal_error(...)` — server/database failures
-- **Tool functions return `Err(MailMcpError)`, not `Ok(Response::error(...))`** — the generic `call_typed_tool` handler auto-converts via `?`. Never wrap errors in a successful `Ok` response body.
+- **Return typed `MailMcpError` failures from tools.** Only the MCP adapter converts them to execution results or JSON-RPC errors under section 3. Keep CLI classification separate.
 - **The bundled agent skill is embedded in the binary, so it must be maintained with the code.** `skills/apple-mail-cli/` is compiled into the executable with `include_str!` and served to agents by `rusty_apple_mail_mcp skills get apple-mail-cli`. Anything that changes what the skill tells an agent to do — CLI commands, flags, output shapes, `ErrorKind` variants, exit codes, the process contract — requires an update to that skill **in the same change, in the same commit**.
 - **A behaviour change with a stale skill is a defect, not a documentation debt.** The skill is the only instruction an installed agent reads. A stale skill points agents at commands that no longer exist, or hides a flag they need.
 
@@ -227,21 +223,12 @@ main() / CLI handler
 
 ### MCP-specific error rules
 
-- **Tool parameter validation errors** (serde deserialization failures like unknown fields, wrong types):
-  return `Err(McpError::invalid_params(...))` — serde's `DeserializeOwned` catches these
-  generically in `call_typed_tool` at `src/server/handler.rs:95-96`.
+Follow the [tools error contract](https://modelcontextprotocol.io/specification/2026-07-28/server/tools#error-handling).
 
-- **Unknown tool name**: `Err(McpError::invalid_request(...))` — protocol-level error.
-
-- **Domain errors** (validation failures, resource not found, DB locked):
-  return `Err(MailMcpError)` — auto-converted to native `McpError` via
-  `From<MailMcpError> for McpError` in `error.rs`.
-
-- **Implementation**: `MailMcpError` has a `From<MailMcpError> for rmcp::ErrorData` impl
-  that maps each variant:
-  - `Validation(msg)` → `McpError::invalid_params(msg, None)` — bad input
-  - `MessageNotFound { id }` / `AttachmentNotFound { id, message_id }` → `McpError::invalid_params(...)` — resource missing
-  - Everything else → `McpError::internal_error(...)` — server/IO/database failures
+- Keep malformed JSON-RPC requests, invalid CallToolRequest envelopes and unknown tools as protocol errors.
+- Report invalid tool arguments (including serde errors), domain validation, missing messages and missing attachments with `CallToolResult::error` and actionable text. Check `isError` before reading `structuredContent`.
+- Convert infrastructure errors via `From<MailMcpError> for rmcp::ErrorData`.
+- Use `not_found` for a valid empty search or account list. Use `partial` for usable incomplete content.
 
 ## 4. Types & Data Modeling
 
@@ -447,7 +434,7 @@ src/
 │   ├── messages.rs     ←   message queries
 │   └── epoch.rs        ←   Mac absolute time conversion
 ├── mail.rs             ← re-exports for mail file handling
-│   ├── cache.rs        ←   LRU cache for parsed messages
+│   ├── cache.rs        ←   account-specific path and mailbox caches
 │   ├── locator.rs      ←   emlx file path resolution
 │   ├── parser.rs       ←   emlx parsing
 │   ├── extractor.rs    ←   HTML text extraction
@@ -462,7 +449,6 @@ src/
 │           ├── get_message.rs      ← GetMessageParams
 │           ├── get_attachment.rs   ← GetAttachmentParams
 │           ├── list_accounts.rs    ← ListAccountsParams
-│           ├── list_mailboxes.rs
 │           └── message_lookup.rs   ← shared message lookup helpers
 ├── skills.rs           ← bundled skill catalog: embedded documents, frontmatter, lookup
 └── runner.rs           ← wire everything together; start MCP server
@@ -501,55 +487,12 @@ pub struct SomeToolParams {
 - `JsonSchema`: auto-generates the tool's input schema for the client.
 - `#[serde(default)]`: for optional fields.
 
-### EmptyToolParams
+### Typed dispatch
 
-Tools that accept no arguments use a zero-sized struct:
-
-```rust
-#[derive(Debug, Default, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct EmptyToolParams {}
-```
-
-Used in `handler.rs` for `list_mailboxes`.
-
-### call_typed_tool pattern
-
-All tools route through a single generic dispatcher in `handler.rs`:
-
-```rust
-fn call_typed_tool<TParams, TResponse, F>(
-    &self,
-    arguments: Map<String, Value>,
-    tool_fn: F,
-) -> Result<CallToolResult, McpError>
-where
-    TParams: DeserializeOwned,
-    TResponse: Serialize,
-    F: FnOnce(&MailConfig, TParams) -> Result<TResponse, MailMcpError>,
-```
-
-- **Deserialization error** → `McpError::invalid_params` with serde message.
-- **Business logic error** → `McpError::internal_error` with the error message.
-- **Success** → `CallToolResult::success` with JSON content.
-
-### validate_params pattern
-
-Tools with complex validation (e.g. `search_messages`) should have a
-`validate_params` function that returns a `Result<(), &'static str>`.
-Called before the main query to fail early with actionable guidance.
-
-```rust
-fn validate_params(params: &SearchMessagesParams) -> Result<(), &'static str> {
-    if params.sender.is_some()
-        && !params.subject_query.is_some()
-        ...
-    {
-        // ... validation logic
-    }
-    Ok(())
-}
-```
+Use `MailMcpServer::read_only_tool` for paired input and output schemas.
+Route each call through `call_typed_tool` with a closure accepting the decoded parameter type.
+Keep SQLite and file work on the bounded blocking workers. Use `CallToolResult::structured`
+for completed responses and follow section 3 for errors. Validate once in the shared use case.
 
 ## 10. YAGNI — You Aren't Gonna Need It
 
@@ -608,11 +551,13 @@ Test tool error responses via JSON serialization, not tight coupling to
 `Content` enum variants:
 
 ```rust
-let call_result = handler.call_tool_by_name("search_messages", args).await;
-let json = serde_json::to_string(&call_result).unwrap();
-assert!(json.contains("isError"), "should indicate error: {json}");
-assert!(json.contains("Invalid parameters"), "should have guidance: {json}");
+let result = handler.call_tool_by_name("search_messages", args).await.expect("execution result");
+let json = serde_json::to_value(result).expect("serialize");
+assert_eq!(json["isError"], true);
+assert!(json["content"][0]["text"].is_string());
 ```
+
+Check protocol failures by their JSON-RPC error code. Exercise discovery and direct calls over stdio.
 
 ### Testability Rules
 
@@ -723,5 +668,5 @@ Before submitting any code, verify that NONE of these are present:
 - Bare `panic!` in library code called with user input
 - Missing `///` doc comment on any pub item
 - Param struct without `#[serde(deny_unknown_fields)]`
-- Returning `Ok(Response::error(...))` for tool-level validation errors (return `Err(MailMcpError::Validation(...))` instead)
+- Mapping errors to MCP results inside domain functions
 - Behaviour change shipped while `skills/apple-mail-cli/` still describes the old behaviour

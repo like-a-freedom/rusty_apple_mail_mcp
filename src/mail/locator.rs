@@ -117,6 +117,30 @@ impl<'a> EmlxLocator<'a> {
         self.locate(request, LookupMode::Quick)
     }
 
+    pub(crate) fn locate_row(
+        &self,
+        config: &crate::config::MailConfig,
+        row: &crate::db::MessageRow,
+        mode: LookupMode,
+    ) -> Option<PathBuf> {
+        let hints = row
+            .global_message_id
+            .map(|id| id.to_string())
+            .into_iter()
+            .chain(row.message_id.iter().cloned())
+            .collect::<Vec<_>>();
+        let request = Lookup::new(
+            config.mail_directory.join(&config.mail_version),
+            row.mailbox_url.as_deref()?,
+            row.rowid,
+            &hints,
+            row.message_id_header
+                .as_deref()
+                .or(row.message_id.as_deref()),
+        );
+        self.locate(request, mode)
+    }
+
     fn locate(&self, request: Lookup<'_>, mode: LookupMode) -> Option<PathBuf> {
         for dir in candidate_mailbox_directories(&request.key.mail_root, request.url) {
             if !is_local_file_tree(&request.key.mail_root, &dir) {
@@ -223,7 +247,7 @@ impl<'a> EmlxLocator<'a> {
     }
 }
 #[derive(Clone, Copy, Debug)]
-enum LookupMode {
+pub(crate) enum LookupMode {
     Quick,
     Full,
 }

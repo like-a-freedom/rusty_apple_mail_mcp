@@ -1,7 +1,6 @@
 //! `search_messages` tool implementation.
 
 use std::sync::Arc;
-use std::time::Instant;
 
 use crate::db::{
     MailRepository, MessagePage, MessageRow, SearchParams, SubjectCriterion, SubjectMatch,
@@ -35,6 +34,7 @@ pub struct SearchMessagesParams {
     pub mailbox: Option<String>,
     /// Maximum number of results (default 20, min 1, max 100)
     #[serde(default = "default_limit")]
+    #[schemars(range(min = 1, max = 100))]
     pub limit: u32,
     /// Offset for pagination (use `next_offset` from previous response)
     #[serde(default)]
@@ -92,6 +92,7 @@ pub struct SearchMessagesInput {
     pub mailbox: Option<String>,
     /// Maximum number of results (default 20, min 1, max 100)
     #[serde(default = "default_limit")]
+    #[schemars(range(min = 1, max = 100))]
     pub limit: u32,
     /// Offset for pagination (use `next_offset` from previous response)
     #[serde(default)]
@@ -272,50 +273,28 @@ fn preview_text(body: &str) -> String {
     body.trim().chars().take(200).collect()
 }
 
-fn describe_search_filters(params: &SearchMessagesInput) -> String {
-    let mut parts = Vec::new();
-
-    if let Some(subject_query) = params.subject_query.as_deref() {
-        parts.push(format!("subject_query={subject_query:?}"));
-        parts.push(format!("subject_match={:?}", params.subject_match));
-    }
-    if let Some(date_from) = params.date_from.as_deref() {
-        parts.push(format!("date_from={date_from}"));
-    }
-    if let Some(date_to) = params.date_to.as_deref() {
-        parts.push(format!("date_to={date_to}"));
-    }
-    if let Some(sender) = params.sender.as_deref() {
-        parts.push(format!("sender={sender}"));
-    }
-    if let Some(participant) = params.participant.as_deref() {
-        parts.push(format!("participant={participant}"));
-    }
-    if let Some(account) = params.account.as_deref() {
-        parts.push(format!("account={account}"));
-    }
-    if let Some(mailbox) = params.mailbox.as_deref() {
-        parts.push(format!("mailbox={mailbox:?}"));
-    }
-
-    parts.push(format!(
-        "include_body_preview={}",
-        params.include_body_preview
-    ));
-    parts.push(format!("include_total={}", params.include_total));
-    parts.push(format!("limit={}", params.limit));
-    parts.push(format!("offset={}", params.offset));
-
-    parts.join(", ")
+#[derive(Debug)]
+struct PageRequest {
+    limit: u32,
+    offset: u32,
 }
 
-#[derive(Debug, Clone, Default)]
-struct SearchMetadata {
-    summary: Option<String>,
-    attachment_count: u32,
+impl PageRequest {
+    fn next_offset(&self, rows: &mut Vec<MessageRow>) -> Result<Option<u32>, MailMcpError> {
+        if rows.len() <= self.limit as usize {
+            return Ok(None);
+        }
+        rows.truncate(self.limit as usize);
+        self.offset.checked_add(self.limit).map(Some).ok_or_else(|| {
+            MailMcpError::Validation(format!(
+                "Cannot continue past offset {} with limit {}. Narrow the search and restart from offset 0.",
+                self.offset, self.limit
+            ))
+        })
+    }
 }
 
-fn validate_params(params: &SearchMessagesInput) -> Result<(), String> {
+fn validate_params(params: &SearchMessagesInput) -> Result<PageRequest, String> {
     let has_any_filter = params.subject_query.is_some()
         || params.date_from.is_some()
         || params.date_to.is_some()
@@ -332,12 +311,15 @@ fn validate_params(params: &SearchMessagesInput) -> Result<(), String> {
 
     if !(1..=100).contains(&params.limit) {
         return Err(format!(
-            "limit must be between 1 and 100, got {}; use --offset to paginate beyond 100 results",
+            "limit must be between 1 and 100, got {}. Use offset to paginate beyond 100 results",
             params.limit
         ));
     }
 
-    Ok(())
+    Ok(PageRequest {
+        limit: params.limit,
+        offset: params.offset,
+    })
 }
 
 fn parse_date_range(params: &SearchMessagesInput) -> Result<(Option<i64>, Option<i64>), String> {
@@ -367,28 +349,33 @@ fn parse_date_range(params: &SearchMessagesInput) -> Result<(Option<i64>, Option
     Ok((date_from_ts, date_to_ts))
 }
 
-fn hydrate_search_result(
-    locator: &EmlxLocator<'_>,
-    row: &MessageRow,
-    epoch_offset_s: i64,
-    include_body_preview: bool,
-    metadata: Option<&SearchMetadata>,
-    mail_root: &std::path::Path,
-    mail_version: &str,
-) -> SearchMessageResult {
-    let mut meta = MessageMeta::from_row(row, epoch_offset_s);
-    if let Some(metadata) = metadata {
-        meta = meta.with_attachment_count(metadata.attachment_count);
-        if include_body_preview && let Some(summary) = metadata.summary.as_deref() {
-            let preview = preview_text(summary);
-            if !preview.is_empty() {
-                meta = meta.with_body_preview(preview);
+struct Hydration<'a> {
+    config: &'a MailConfig,
+    locator: &'a EmlxLocator<'a>,
+    epoch: i64,
+    preview: bool,
+}
+
+impl Hydration<'_> {
+    fn hydrate(
+        &self,
+        row: &MessageRow,
+        metadata: Option<&crate::db::MessageMetadata>,
+    ) -> SearchMessageResult {
+        let mut meta = MessageMeta::from_row(row, self.epoch);
+        if let Some(data) = metadata {
+            meta = meta.with_attachment_count(data.attachment_count);
+        }
+        if self.preview {
+            let summary = metadata
+                .and_then(|m| m.summary.as_deref())
+                .map(preview_text)
+                .filter(|text| !text.is_empty());
+            if let Some(text) = summary.or_else(|| self.file_preview(row)) {
+                meta = meta.with_body_preview(text);
             }
         }
-    }
-
-    if !include_body_preview || meta.body_preview.is_some() {
-        return SearchMessageResult {
+        SearchMessageResult {
             id: meta.id,
             subject: meta.subject,
             from: meta.from,
@@ -396,67 +383,23 @@ fn hydrate_search_result(
             mailbox: meta.mailbox,
             attachment_count: meta.attachment_count,
             body_preview: meta.body_preview,
-        };
-    }
-
-    let mut numeric_hints = vec![row.rowid.to_string()];
-    if let Some(global_message_id) = row.global_message_id {
-        numeric_hints.push(global_message_id.to_string());
-    }
-    if let Some(message_id) = row.message_id.as_ref() {
-        numeric_hints.push(message_id.clone());
-    }
-    numeric_hints.sort();
-    numeric_hints.dedup();
-
-    if let Some(mailbox_url) = row.mailbox_url.as_deref()
-        && let Some(path) = locator.locate_emlx_quick_with_hints(
-            mail_root,
-            mail_version,
-            mailbox_url,
-            row.rowid,
-            &numeric_hints,
-            row.message_id_header
-                .as_deref()
-                .or(row.message_id.as_deref()),
-        )
-        && let Ok(parsed) = parse_emlx_without_attachment_content(&path)
-        && let Some(text) = parsed.body_text.or(parsed.body_html)
-    {
-        let preview = preview_text(&text);
-        if !preview.is_empty() {
-            meta = meta.with_body_preview(preview);
         }
     }
 
-    SearchMessageResult {
-        id: meta.id,
-        subject: meta.subject,
-        from: meta.from,
-        date_sent: meta.date_sent,
-        mailbox: meta.mailbox,
-        attachment_count: meta.attachment_count,
-        body_preview: meta.body_preview,
+    fn file_preview(&self, row: &MessageRow) -> Option<String> {
+        let path =
+            self.locator
+                .locate_row(self.config, row, crate::mail::locator::LookupMode::Quick)?;
+        let parsed = parse_emlx_without_attachment_content(&path).ok()?;
+        let body = parsed.body_text.or_else(|| {
+            parsed
+                .body_html
+                .as_deref()
+                .map(crate::mail::html_to_plain_text)
+        })?;
+        let text = preview_text(&body);
+        (!text.is_empty()).then_some(text)
     }
-}
-
-fn load_search_metadata(
-    repo: &dyn MailRepository,
-    message_ids: &[i64],
-) -> Result<std::collections::HashMap<i64, SearchMetadata>, MailMcpError> {
-    let metadata_map = repo.get_message_metadata(message_ids)?;
-    Ok(metadata_map
-        .into_iter()
-        .map(|(id, meta)| {
-            (
-                id,
-                SearchMetadata {
-                    summary: meta.summary,
-                    attachment_count: meta.attachment_count,
-                },
-            )
-        })
-        .collect())
 }
 
 /// Resolve a human-friendly account filter value to a canonical account ID
@@ -480,10 +423,15 @@ fn resolve_account_filter(
     };
 
     if account_metadata.is_empty() {
+        let id = value.trim();
+        if crate::db::mailbox_account_id(&format!("{id}/")).as_deref() == Some(id)
+            && allowed_account_ids.is_none_or(|ids| ids.iter().any(|allowed| allowed == id))
+        {
+            return Ok(Some(id.to_owned()));
+        }
         return Err(MailMcpError::Validation(format!(
             "Account filter \"{value}\" cannot be resolved without account metadata. \
-             Set APPLE_MAIL_ACCOUNT to restrict access, or use a canonical account ID \
-             (e.g. ews://UUID). Use list_accounts to see available account names, emails, or IDs."
+             Use a canonical account ID from list_accounts (e.g. ews://UUID)."
         )));
     }
 
@@ -550,36 +498,107 @@ fn build_not_found_guidance(params: &SearchMessagesInput) -> String {
         .to_string()
 }
 
-fn search_page_with_criterion(
-    repo: &dyn MailRepository,
-    params: &SearchMessagesInput,
-    date_from_ts: Option<i64>,
-    date_to_ts: Option<i64>,
-    allowed_accounts: Option<&[String]>,
-) -> Result<MessagePage, MailMcpError> {
-    // The subject travels as a validated criterion, never as raw text: a
-    // literal request must not be able to fall back onto the token path.
-    let subject = SubjectCriterion::try_new(params.subject_match, params.subject_query.as_deref())?;
-    let search_params = SearchParams {
-        subject_query: None,
-        date_from: date_from_ts,
-        date_to: date_to_ts,
-        sender: params.sender.clone(),
-        participant: params.participant.clone(),
-        account: params.account.clone(),
-        allowed_accounts: allowed_accounts.map(|v| v.to_vec()),
-        mailbox: params.mailbox.clone(),
-        limit: params.limit.saturating_add(1),
-        offset: params.offset,
-    };
-
-    repo.search_messages_page(search_params, subject.as_ref(), params.include_total)
+#[derive(Debug)]
+struct Search {
+    input: SearchMessagesInput,
+    page: PageRequest,
+    filters: SearchParams,
+    subject: Option<SubjectCriterion>,
 }
 
-/// Internal search implementation shared by the MCP and CLI entry points.
+impl Search {
+    fn prepare(config: &MailConfig, input: SearchMessagesInput) -> Result<Self, MailMcpError> {
+        let page = validate_params(&input).map_err(MailMcpError::Validation)?;
+        let (date_from, date_to) = parse_date_range(&input).map_err(MailMcpError::Validation)?;
+        let subject =
+            SubjectCriterion::try_new(input.subject_match, input.subject_query.as_deref())?;
+        let account = resolve_account_filter(
+            input.account.as_deref(),
+            &config.account_metadata,
+            config.allowed_account_ids(),
+        )?;
+        // The repository owns its filters. Keep the request for empty-page guidance.
+        let filters = SearchParams {
+            subject_query: None,
+            date_from,
+            date_to,
+            account,
+            sender: input.sender.clone(),
+            participant: input.participant.clone(),
+            allowed_accounts: config.allowed_account_ids().map(<[String]>::to_vec),
+            mailbox: input.mailbox.clone(),
+            limit: page.limit + 1,
+            offset: page.offset,
+        };
+        Ok(Self {
+            input,
+            page,
+            filters,
+            subject,
+        })
+    }
+
+    fn execute(
+        self,
+        config: &MailConfig,
+        repo: &dyn MailRepository,
+        locator: &EmlxLocator<'_>,
+    ) -> Result<SearchMessagesOutput, MailMcpError> {
+        let MessagePage {
+            mut rows,
+            total_matches,
+        } = repo.search_messages_page(
+            self.filters,
+            self.subject.as_ref(),
+            self.input.include_total,
+        )?;
+        if rows.is_empty() {
+            return Ok(SearchMessagesOutput::not_found(
+                build_not_found_guidance(&self.input),
+                total_matches,
+            ));
+        }
+        let next_offset = self.page.next_offset(&mut rows)?;
+        let ids = rows.iter().map(|row| row.rowid).collect::<Vec<_>>();
+        let metadata = repo.get_message_metadata(&ids)?;
+        let hydration = Hydration {
+            config,
+            locator,
+            epoch: repo.detect_epoch_offset()?,
+            preview: self.input.include_body_preview,
+        };
+        let messages = rows
+            .iter()
+            .map(|row| hydration.hydrate(row, metadata.get(&row.rowid)))
+            .collect();
+        tracing::debug!(
+            rows = rows.len(),
+            has_more = next_offset.is_some(),
+            "search complete"
+        );
+        Ok(SearchMessagesOutput::success(
+            messages,
+            next_offset.is_some(),
+            next_offset,
+            total_matches,
+        ))
+    }
+}
+
+/// Search the scoped index through an existing repository.
+pub(crate) fn search_index(
+    config: &MailConfig,
+    repo: &dyn MailRepository,
+    locator: &EmlxLocator<'_>,
+    params: SearchMessagesInput,
+) -> Result<SearchMessagesOutput, MailMcpError> {
+    Search::prepare(config, params)?.execute(config, repo, locator)
+}
+
+/// Run search with literal matching and optional totals for existing Rust callers.
 ///
-/// Returns [`SearchMessagesOutput`] so a requested exact count reaches the
-/// wire; the legacy [`SearchMessagesResponse`] adapters drop it.
+/// # Errors
+/// Returns validation or storage failures.
 pub async fn search_messages_with_options(
     config: &MailConfig,
     repo: Arc<dyn MailRepository>,
@@ -587,106 +606,7 @@ pub async fn search_messages_with_options(
     locator: &EmlxLocator<'_>,
     params: SearchMessagesInput,
 ) -> Result<SearchMessagesOutput, MailMcpError> {
-    let total_started = Instant::now();
-    let filters_description = describe_search_filters(&params);
-    validate_params(&params).map_err(MailMcpError::Validation)?;
-
-    let (date_from_ts, date_to_ts) = parse_date_range(&params).map_err(MailMcpError::Validation)?;
-
-    let epoch_offset_s = repo.detect_epoch_offset()?;
-
-    let resolved_account = resolve_account_filter(
-        params.account.as_deref(),
-        &config.account_metadata,
-        config.allowed_account_ids(),
-    )?;
-    let mut params = params;
-    params.account = resolved_account;
-
-    let sql_started = Instant::now();
-
-    let page = search_page_with_criterion(
-        &*repo,
-        &params,
-        date_from_ts,
-        date_to_ts,
-        config.allowed_account_ids(),
-    )?;
-    let total_matches = page.total_matches;
-    let mut rows = page.rows;
-    let sql_elapsed = sql_started.elapsed();
-
-    let has_more = rows.len() > params.limit as usize;
-    if has_more {
-        rows.truncate(params.limit as usize);
-    }
-
-    let metadata_started = Instant::now();
-    let message_ids = rows.iter().map(|row| row.rowid).collect::<Vec<_>>();
-    let search_metadata = load_search_metadata(repo.as_ref(), &message_ids)?;
-    let metadata_elapsed = metadata_started.elapsed();
-
-    if rows.is_empty() {
-        tracing::debug!(
-            "search_messages completed: 0 result(s), sql={} ms, metadata={} ms, hydration=0 ms, total={} ms; filters: {}",
-            sql_elapsed.as_millis(),
-            metadata_elapsed.as_millis(),
-            total_started.elapsed().as_millis(),
-            filters_description,
-        );
-        return Ok(SearchMessagesOutput::not_found(
-            build_not_found_guidance(&params),
-            total_matches,
-        ));
-    }
-
-    let hydration_started = Instant::now();
-    let messages = rows
-        .iter()
-        .map(|row| {
-            hydrate_search_result(
-                locator,
-                row,
-                epoch_offset_s,
-                params.include_body_preview,
-                search_metadata.get(&row.rowid),
-                &config.mail_directory,
-                &config.mail_version,
-            )
-        })
-        .collect::<Vec<_>>();
-    let hydration_elapsed = hydration_started.elapsed();
-
-    tracing::debug!(
-        "search_messages completed: {} result(s), sql={} ms, metadata={} ms, hydration={} ms, total={} ms; filters: {}",
-        messages.len(),
-        sql_elapsed.as_millis(),
-        metadata_elapsed.as_millis(),
-        hydration_elapsed.as_millis(),
-        total_started.elapsed().as_millis(),
-        filters_description,
-    );
-    let next_offset = if !has_more {
-        None
-    } else {
-        // The offset is a cursor this tool hands back, so a cursor past the
-        // representable range rejects the request here rather than failing on
-        // the next call.
-        Some(params.offset.checked_add(params.limit).ok_or_else(|| {
-            MailMcpError::Validation(format!(
-                "Cannot continue past offset {} with limit {}: the next page offset would \
-                 overflow u32. Narrow the search (fewer or broader filters) and restart from \
-                 offset 0.",
-                params.offset, params.limit
-            ))
-        })?)
-    };
-    Ok(SearchMessagesOutput::success(
-        messages,
-        has_more,
-        next_offset,
-        total_matches,
-    ))
+    search_index(config, repo.as_ref(), locator, params)
 }
 
 /// Run the tool from the public [`SearchMessagesParams`] shape, dropping any
@@ -719,7 +639,7 @@ pub async fn search_messages_async(
 }
 
 /// Public sync tool function for CLI usage.
-/// Creates repository and attachment store internally, then delegates to the async implementation.
+/// Validates the request before opening the local index.
 pub fn search_messages(
     config: &MailConfig,
     params: SearchMessagesParams,
@@ -749,18 +669,10 @@ fn run_search_sync(
     config: &MailConfig,
     params: SearchMessagesInput,
 ) -> Result<SearchMessagesOutput, MailMcpError> {
-    let db_path = config.envelope_db_path();
-    let repo = Arc::new(crate::db::SqliteMailRepository::new(&db_path)?);
-    let store = Arc::new(crate::mail::FilesystemAttachmentStore::new(
-        &config.mail_directory,
-    ));
+    let search = Search::prepare(config, params)?;
+    let repo = crate::db::SqliteMailRepository::new(config.envelope_db_path())?;
     let registry = crate::mail::CacheRegistry::new();
-    let locator = EmlxLocator::new(&registry);
-    let future = search_messages_with_options(config, repo, store, &locator, params);
-    match tokio::runtime::Handle::try_current() {
-        Ok(handle) => tokio::task::block_in_place(|| handle.block_on(future)),
-        Err(_) => tokio::runtime::Runtime::new()?.block_on(future),
-    }
+    search.execute(config, &repo, &EmlxLocator::new(&registry))
 }
 
 #[cfg(test)]
@@ -1065,6 +977,15 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn sync_search_messages_works_inside_tokio_runtime() {
+        check_sync_search();
+    }
+
+    #[tokio::test]
+    async fn sync_search_messages_works_inside_current_thread_runtime() {
+        check_sync_search();
+    }
+
+    fn check_sync_search() {
         let (_temp, config) = make_test_config();
         // Remove placeholder and create a real SQLite database
         let db_path = config.envelope_db_path();
@@ -1115,7 +1036,6 @@ mod tests {
             include_body_preview: false,
         };
 
-        // Call the SYNC function from inside a tokio runtime — exercises block_in_place
         let result = search_messages(&config, params).expect("sync search inside tokio runtime");
         assert_eq!(result.messages.len(), 1);
         assert_eq!(result.messages[0].subject, "Test Subject");
@@ -1414,8 +1334,8 @@ mod tests {
             "should explain the problem: {msg}"
         );
         assert!(
-            msg.contains("APPLE_MAIL_ACCOUNT"),
-            "should suggest env var: {msg}"
+            msg.contains("canonical account ID"),
+            "should recommend a supported selector: {msg}"
         );
         assert!(
             msg.contains("list_accounts"),

@@ -37,7 +37,8 @@ Scope is the startup allowlist and applies to every later call. Pass it with
 top-level `--account` is a deprecated alias of the same thing. The `--account` flag on `search`
 filters a single call; Scope applies to all of them.
 
-Run `list-accounts` before you use any account ID or mailbox name.
+Run `list-accounts` before you use any account ID or mailbox name. Use the canonical
+`account_id` for `search --account` when names or email addresses are unavailable.
 
 Done when: Scope and Filter stay distinct, and every account or mailbox selector came from
 `list-accounts` output or from the user.

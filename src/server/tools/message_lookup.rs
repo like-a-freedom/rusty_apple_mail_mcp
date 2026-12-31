@@ -47,26 +47,7 @@ pub(crate) fn locate_message_file(
     config: &MailConfig,
     row: &MessageRow,
 ) -> Option<PathBuf> {
-    let mut numeric_hints = vec![row.rowid.to_string()];
-    if let Some(global_message_id) = row.global_message_id {
-        numeric_hints.push(global_message_id.to_string());
-    }
-    if let Some(message_id) = row.message_id.as_ref() {
-        numeric_hints.push(message_id.clone());
-    }
-    numeric_hints.sort();
-    numeric_hints.dedup();
-
-    locator.locate_emlx_with_hints(
-        &config.mail_directory,
-        &config.mail_version,
-        row.mailbox_url.as_deref().unwrap_or(""),
-        row.rowid,
-        &numeric_hints,
-        row.message_id_header
-            .as_deref()
-            .or(row.message_id.as_deref()),
-    )
+    locator.locate_row(config, row, crate::mail::locator::LookupMode::Full)
 }
 
 #[cfg(test)]

@@ -3,18 +3,20 @@
 use crate::config::{MailConfig, validate_config};
 use crate::db::{MailRepository, SqliteMailRepository};
 use crate::error::MailMcpError;
-use crate::mail::{AttachmentStore, CacheRegistry, EmlxLocator, FilesystemAttachmentStore};
+use crate::mail::{CacheRegistry, EmlxLocator};
 use crate::server::tools::{
     GetAttachmentParams, GetAttachmentResponse, GetMessageParams, GetMessageResponse,
     ListAccountsParams, ListAccountsResponse, SearchMessagesInput, SearchMessagesOutput,
-    get_attachment_content as tool_get_attachment, get_message as tool_get_message,
-    list_accounts as tool_list_accounts, search_messages_with_options as tool_search_messages,
+    get_attachment_content_with_conn as tool_get_attachment,
+    get_message_with_conn as tool_get_message, list_accounts_with_conn as tool_list_accounts,
+    search_index as tool_search_messages,
 };
 use rmcp::{
     ErrorData as McpError, ServerHandler,
     model::{
-        CallToolRequestParams, CallToolResponse, CallToolResult, Implementation, ListToolsResult,
-        PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool, ToolAnnotations,
+        CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
+        ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
+        ToolAnnotations,
     },
     service::{RequestContext, RoleServer},
 };
@@ -24,13 +26,46 @@ use serde_json::{Map, Value, json};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+const MAX_WORKERS: usize = 8;
+const MAX_CALLS_PER_SECOND: usize = 64;
+
+struct CallLimits {
+    slots: Arc<tokio::sync::Semaphore>,
+    starts: std::sync::Mutex<std::collections::VecDeque<Instant>>,
+}
+
+impl Default for CallLimits {
+    fn default() -> Self {
+        Self {
+            slots: Arc::new(tokio::sync::Semaphore::new(MAX_WORKERS)),
+            starts: std::sync::Mutex::default(),
+        }
+    }
+}
+
+impl CallLimits {
+    fn acquire(&self, now: Instant) -> Result<tokio::sync::OwnedSemaphorePermit, McpError> {
+        let busy = || McpError::internal_error("Mail server busy. Retry after one second.", None);
+        let permit = Arc::clone(&self.slots)
+            .try_acquire_owned()
+            .map_err(|_| busy())?;
+        let mut starts = self.starts.lock().map_err(|_| busy())?;
+        starts.retain(|start| now.saturating_duration_since(*start) < Duration::from_secs(1));
+        if starts.len() >= MAX_CALLS_PER_SECOND {
+            return Err(busy());
+        }
+        starts.push_back(now);
+        Ok(permit)
+    }
+}
+
 /// `MailMcpServer` - MCP server for Apple Mail read-only access.
 #[derive(Clone)]
 pub struct MailMcpServer {
     config: Arc<MailConfig>,
     repo: Arc<dyn MailRepository>,
-    attachment_store: Arc<dyn AttachmentStore>,
-    registry: CacheRegistry,
+    registry: Arc<CacheRegistry>,
+    limits: Arc<CallLimits>,
 }
 
 impl MailMcpServer {
@@ -60,12 +95,11 @@ impl MailMcpServer {
         }
         validate_config(&config)?;
         let repo = Arc::new(SqliteMailRepository::new(&db_path)?);
-        let attachment_store = Arc::new(FilesystemAttachmentStore::new(&config.mail_directory));
         Ok(Self {
             config: Arc::new(config),
             repo,
-            attachment_store,
-            registry: CacheRegistry::new(),
+            registry: Arc::new(CacheRegistry::new()),
+            limits: Arc::default(),
         })
     }
 
@@ -110,33 +144,26 @@ impl MailMcpServer {
         );
     }
 
-    /// Parse typed tool parameters, execute the tool with repo and store, and wrap its JSON response.
-    fn call_tool_with_repo<TParams, TResponse, F>(
-        &self,
+    fn call_typed_tool<P: DeserializeOwned, R: Serialize>(
         arguments: Map<String, Value>,
-        tool_fn: F,
-    ) -> Result<CallToolResult, McpError>
-    where
-        TParams: DeserializeOwned,
-        TResponse: Serialize,
-        F: FnOnce(
-            &dyn MailRepository,
-            &dyn AttachmentStore,
-            &MailConfig,
-            &EmlxLocator<'_>,
-            TParams,
-        ) -> Result<TResponse, MailMcpError>,
-    {
-        let params: TParams = serde_json::from_value(Value::Object(arguments))
-            .map_err(|e| McpError::invalid_params(e.to_string(), None))?;
-        let locator = EmlxLocator::new(&self.registry);
-        let response = tool_fn(
-            self.repo.as_ref(),
-            self.attachment_store.as_ref(),
-            self.config.as_ref(),
-            &locator,
-            params,
-        )?;
+        run: impl FnOnce(P) -> Result<R, MailMcpError>,
+    ) -> Result<CallToolResult, McpError> {
+        let response = match serde_json::from_value(Value::Object(arguments))
+            .map_err(|error| MailMcpError::Validation(format!("Invalid parameters: {error}")))
+            .and_then(run)
+        {
+            Ok(value) => value,
+            Err(
+                error @ (MailMcpError::Validation(_)
+                | MailMcpError::MessageNotFound { .. }
+                | MailMcpError::AttachmentNotFound { .. }),
+            ) => {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
+                    error.to_string(),
+                )]));
+            }
+            Err(error) => return Err(error.into()),
+        };
         let value = serde_json::to_value(response).map_err(|e| {
             McpError::internal_error(
                 "failed to serialize response",
@@ -182,31 +209,34 @@ impl MailMcpServer {
         name: &str,
         arguments: Map<String, Value>,
     ) -> Result<CallToolResult, McpError> {
-        match name {
-            "search_messages" => {
-                let params: SearchMessagesInput = serde_json::from_value(Value::Object(arguments))
-                    .map_err(|e| McpError::invalid_params(e.to_string(), None))?;
-                let response = tool_search_messages(
-                    self.config.as_ref(),
-                    self.repo.clone(),
-                    self.attachment_store.clone(),
-                    &EmlxLocator::new(&self.registry),
-                    params,
-                )
-                .await?;
-                let value = serde_json::to_value(response).map_err(|e| {
-                    McpError::internal_error(
-                        "failed to serialize response",
-                        Some(json!({ "reason": e.to_string() })),
-                    )
-                })?;
-                Ok(CallToolResult::structured(value))
+        let permit = self.limits.acquire(Instant::now())?;
+        let repo = Arc::clone(&self.repo);
+        let config = Arc::clone(&self.config);
+        let registry = Arc::clone(&self.registry);
+        let name = name.to_owned();
+        tokio::task::spawn_blocking(move || {
+            // A cancelled request must occupy its slot until the blocking work finishes.
+            let _permit = permit;
+            let locator = EmlxLocator::new(&registry);
+            let repo = repo.as_ref();
+            match name.as_str() {
+                "search_messages" => Self::call_typed_tool(arguments, |p| {
+                    tool_search_messages(&config, repo, &locator, p)
+                }),
+                "get_message" => Self::call_typed_tool(arguments, |p| {
+                    tool_get_message(&config, repo, &locator, p)
+                }),
+                "get_attachment_content" => Self::call_typed_tool(arguments, |p| {
+                    tool_get_attachment(&config, repo, &locator, p)
+                }),
+                "list_accounts" => {
+                    Self::call_typed_tool(arguments, |p| tool_list_accounts(&config, repo, p))
+                }
+                _ => Err(McpError::invalid_request("Unknown tool method", None)),
             }
-            "get_message" => self.call_tool_with_repo(arguments, tool_get_message),
-            "get_attachment_content" => self.call_tool_with_repo(arguments, tool_get_attachment),
-            "list_accounts" => self.call_tool_with_repo(arguments, tool_list_accounts),
-            _ => Err(McpError::invalid_request("Unknown tool method", None)),
-        }
+        })
+        .await
+        .map_err(|_| McpError::internal_error("Mail worker failed", None))?
     }
 }
 
@@ -221,10 +251,12 @@ impl ServerHandler for MailMcpServer {
                 "Read-only Apple Mail access. Workflow: list_accounts → search_messages → \
                  get_message → get_attachment_content. Skip search_messages if message_id is \
                  already known. Scope = startup account allowlist; Filter = per-call \
-                 search_messages constraint. Bodies and attachments arrive in bounded windows: \
+                 search_messages constraint. Search pages use next_offset while has_more is true. \
+                 Keep the same filters. Mail sync can change results between pages. Request \
+                 include_total for an exact row count on that call. Bodies and attachments arrive in bounded windows: \
                  pass window.next_offset and window.source_revision to continue, or restart \
                  at offset 0 on revision mismatch. Partial and not_found responses include \
-                 guidance for the next step.",
+                 guidance for the next step. A complete window can still have extraction_limitations.",
             )
     }
 
@@ -246,9 +278,19 @@ impl ServerHandler for MailMcpServer {
         let args = request.arguments.unwrap_or_default();
         let started = Instant::now();
         let result = self.call_tool_by_name(&name, args).await;
-        let outcome = if result.is_ok() { "success" } else { "error" };
+        let outcome = match &result {
+            Ok(r) if r.is_error != Some(true) => "success",
+            Ok(_) => "tool_error",
+            Err(_) => "error",
+        };
 
-        Self::log_tool_completion(&name, started.elapsed(), outcome);
+        let logged_name = match name.as_ref() {
+            "search_messages" | "list_accounts" | "get_message" | "get_attachment_content" => {
+                name.as_ref()
+            }
+            _ => "unknown",
+        };
+        Self::log_tool_completion(logged_name, started.elapsed(), outcome);
 
         result.map(CallToolResponse::from)
     }
@@ -508,6 +550,46 @@ mod tests {
         assert!(!call_result.content.is_empty());
     }
 
+    #[test]
+    fn shared_budget_releases_workers_and_expires_old_calls() {
+        let limits = CallLimits::default();
+        let now = Instant::now();
+        let busy: Vec<_> = (0..MAX_WORKERS)
+            .map(|_| limits.acquire(now).unwrap())
+            .collect();
+        assert!(limits.acquire(now).is_err());
+        drop(busy);
+        for _ in MAX_WORKERS..MAX_CALLS_PER_SECOND {
+            drop(limits.acquire(now).unwrap());
+        }
+        assert!(limits.acquire(now).is_err());
+        assert!(limits.acquire(now + Duration::from_secs(1)).is_ok());
+    }
+
+    fn assert_tool_error(result: Result<CallToolResult, McpError>, expected: &str) {
+        let wire = serde_json::to_value(result.expect("tool-level result")).expect("serialize");
+        assert_eq!(wire["isError"], true, "{wire}");
+        assert!(wire.get("structuredContent").is_none());
+        assert!(
+            wire["content"][0]["text"]
+                .as_str()
+                .is_some_and(|s| s.contains(expected)),
+            "{wire}"
+        );
+    }
+
+    #[tokio::test]
+    async fn query_failure_stays_a_protocol_error() {
+        let (_home, config) = create_temp_config();
+        let server = MailMcpServer::new(config).expect("server");
+        let args = Map::from_iter([("subject_query".to_owned(), json!("Q3"))]);
+        let error = server
+            .call_tool_by_name("search_messages", args)
+            .await
+            .expect_err("schema missing");
+        assert_eq!(error.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
+    }
+
     #[tokio::test]
     async fn call_tool_by_name_search_messages_requires_filter() {
         let (_temp_dir, config) = create_temp_config();
@@ -516,9 +598,10 @@ mod tests {
         let mut args = Map::new();
         args.insert("limit".to_string(), json!(20));
 
-        let result = server.call_tool_by_name("search_messages", args).await;
-
-        assert!(result.is_err());
+        assert_tool_error(
+            server.call_tool_by_name("search_messages", args).await,
+            "At least one filter",
+        );
     }
 
     #[tokio::test]
@@ -530,15 +613,9 @@ mod tests {
         args.insert("subject_query".to_string(), json!("Q3"));
         args.insert("limit".to_string(), json!(0));
 
-        let err = server
-            .call_tool_by_name("search_messages", args)
-            .await
-            .expect_err("a page size of zero cannot be honoured");
-
-        assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
-        assert!(
-            err.message.contains("limit must be between 1 and 100"),
-            "guidance must restate the accepted range: {err}"
+        assert_tool_error(
+            server.call_tool_by_name("search_messages", args).await,
+            "limit must be between 1 and 100",
         );
     }
 
@@ -551,12 +628,10 @@ mod tests {
         args.insert("subject_query".to_string(), json!("Q3"));
         args.insert("subject_mtcch".to_string(), json!("literal"));
 
-        let err = server
-            .call_tool_by_name("search_messages", args)
-            .await
-            .expect_err("an unknown field must be rejected, not silently ignored");
-
-        assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+        assert_tool_error(
+            server.call_tool_by_name("search_messages", args).await,
+            "unknown field",
+        );
     }
 
     #[tokio::test]
@@ -568,12 +643,10 @@ mod tests {
         args.insert("subject_query".to_string(), json!("Q3"));
         args.insert("subject_match".to_string(), json!("fuzzy"));
 
-        let err = server
-            .call_tool_by_name("search_messages", args)
-            .await
-            .expect_err("an unknown match mode must never reach the query layer");
-
-        assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+        assert_tool_error(
+            server.call_tool_by_name("search_messages", args).await,
+            "fuzzy",
+        );
     }
 
     #[tokio::test]
@@ -585,15 +658,9 @@ mod tests {
         args.insert("sender".to_string(), json!("alice@example.com"));
         args.insert("subject_match".to_string(), json!("literal"));
 
-        let err = server
-            .call_tool_by_name("search_messages", args)
-            .await
-            .expect_err("a literal match without text cannot be honoured");
-
-        assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
-        assert!(
-            err.message.contains("literal"),
-            "the rejection must name the literal mode: {err}"
+        assert_tool_error(
+            server.call_tool_by_name("search_messages", args).await,
+            "literal",
         );
     }
 
@@ -772,15 +839,9 @@ mod tests {
         let mut args = Map::new();
         args.insert("include_total".to_string(), json!(true));
 
-        let err = server
-            .call_tool_by_name("search_messages", args)
-            .await
-            .expect_err("a count request cannot stand in for a filter");
-
-        assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
-        assert!(
-            err.message.contains("At least one filter"),
-            "the rejection must restate the filter rule: {err}"
+        assert_tool_error(
+            server.call_tool_by_name("search_messages", args).await,
+            "At least one filter",
         );
     }
 
@@ -901,6 +962,11 @@ mod tests {
             json!(false)
         );
 
+        let limit = &search_schema["inputSchema"]["properties"]["limit"];
+        assert_eq!(limit["minimum"], 1);
+        assert_eq!(limit["maximum"], 100);
+        assert_eq!(limit["default"], 20);
+
         let get_message = tools
             .iter()
             .find(|tool| tool.name == "get_message")
@@ -931,9 +997,10 @@ mod tests {
         let mut args = Map::new();
         args.insert("limit".to_string(), json!("not_a_number"));
 
-        let result = server.call_tool_by_name("search_messages", args).await;
-
-        assert!(result.is_err());
+        assert_tool_error(
+            server.call_tool_by_name("search_messages", args).await,
+            "invalid type",
+        );
     }
 
     #[test]
@@ -1004,10 +1071,10 @@ mod tests {
         // Call get_message without message_id
         let args = Map::new();
 
-        let result = server.call_tool_by_name("get_message", args).await;
-
-        // Should return an error response (not a panic)
-        assert!(result.is_err() || (result.is_ok() && !result.unwrap().content.is_empty()));
+        assert_tool_error(
+            server.call_tool_by_name("get_message", args).await,
+            "message_id",
+        );
     }
 
     #[tokio::test]
@@ -1018,11 +1085,11 @@ mod tests {
         // Call get_attachment_content without attachment_id
         let args = Map::new();
 
-        let result = server
-            .call_tool_by_name("get_attachment_content", args)
-            .await;
-
-        // Should return an error response (not a panic)
-        assert!(result.is_err() || (result.is_ok() && !result.unwrap().content.is_empty()));
+        assert_tool_error(
+            server
+                .call_tool_by_name("get_attachment_content", args)
+                .await,
+            "attachment_id",
+        );
     }
 }

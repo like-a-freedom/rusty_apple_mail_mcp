@@ -185,7 +185,7 @@ rusty_apple_mail_mcp list-accounts
 | **Persistent process** | Yes | No (per-command spawn) |
 | **Output format** | JSON-RPC messages | Compact JSON by default; `--pretty` opts into formatted JSON |
 | **Real-time streaming** | Yes | No (batch output) |
-| **Error handling** | MCP error codes | Exit codes + stderr |
+| **Error handling** | Tool errors and JSON-RPC errors | Exit codes + stderr |
 
 #### When to Use Each Mode
 
@@ -299,7 +299,7 @@ If `APPLE_MAIL_ACCOUNT` is set, the server resolves each selector through macOS 
 
 #### Discovering account selectors
 
-Run `list_accounts` without scoping first. It shows every account with its name and email:
+Run `list_accounts` to discover canonical IDs. Names and email addresses appear only when account metadata is available. The per-search account filter accepts an ID even without that metadata.
 
 ```bash
 rusty_apple_mail_mcp list-accounts
@@ -381,12 +381,28 @@ Typical usage pattern:
 3. Call `get_message` to fetch the full message you care about.
 4. Use `get_attachment_content` when you need the text of a particular attachment.
 
+### MCP contract
+
+The stdio server supports MCP 2026-07-28 discovery and direct requests with per-request metadata.
+Legacy clients can still initialize with 2025-11-25. The server advertises four read-only tools.
+The CLI skill is bundled separately. No optional MCP extensions are advertised.
+
+Check `isError` first. Invalid tool arguments and missing requested messages or attachments return
+`isError: true` with guidance in `content`. Unknown tools, malformed calls and infrastructure failures
+use JSON-RPC errors. Each server admits up to eight concurrent tool calls and 64 starts per second.
+Retry a busy response after one second.
+
+Use `has_more` and `next_offset` with unchanged filters for live search pages.
+`include_total` counts matching rows in the same SQLite snapshot as that page. Sync can change later pages.
+For bodies and attachments, a complete window means all available text was delivered.
+Check extraction limitations separately, including XLSX coverage of only `xl/worksheets/sheet1.xml`.
+
 ### Token efficiency
 
 The server is optimized to minimize token consumption:
 
 - Routing hints live in `ServerInfo.instructions`, which loads once, instead of repeating them per tool on every request.
-- HTML bodies are converted to plain text through DOM parsing (using `scraper`), typically ten to twenty times smaller than the raw HTML.
+- HTML-only bodies are rendered as `markdown_html`. Use the returned `next_offset` and `source_revision` together for the next window.
 - Completed payloads carry an explicit `outcome` (`success`, `partial`, or `not_found`), while protocol errors stay native errors.
 - `get_message` skips To/CC lists unless `include_recipients=true`.
 - Dates are compact ISO 8601 without seconds (`2024-09-15T00:00Z`).
