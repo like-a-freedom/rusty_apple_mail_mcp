@@ -129,10 +129,9 @@ pub fn resolve_account_selectors(
     let mut resolved = BTreeSet::new();
 
     for selector in selectors {
-        let normalized = normalize_selector(selector);
         let matches = accounts
             .values()
-            .filter(|account| selector_matches(account, &normalized))
+            .filter(|account| selector_matches(account, selector))
             .map(|account| account.account_id.clone())
             .collect::<BTreeSet<_>>();
 
@@ -203,16 +202,18 @@ fn mail_scheme(
 }
 
 fn selector_matches(account: &AccountMetadata, selector: &str) -> bool {
+    let selector = selector.trim();
+    if selector.contains("://") {
+        return account.account_id == selector;
+    }
     [
         account.account_name.as_deref(),
         account.email.as_deref(),
         account.username.as_deref(),
-        Some(account.account_id.as_str()),
     ]
     .into_iter()
     .flatten()
-    .map(normalize_selector)
-    .any(|candidate| candidate == selector)
+    .any(|candidate| candidate.trim().eq_ignore_ascii_case(selector))
 }
 
 fn normalize_optional(value: Option<String>) -> Option<String> {
@@ -220,10 +221,6 @@ fn normalize_optional(value: Option<String>) -> Option<String> {
         let trimmed = value.trim();
         (!trimmed.is_empty()).then(|| trimmed.to_string())
     })
-}
-
-fn normalize_selector(value: &str) -> String {
-    value.trim().to_ascii_lowercase()
 }
 
 fn normalize_email(value: &str) -> Option<String> {
@@ -351,6 +348,16 @@ mod tests {
     }
 
     #[test]
+    fn startup_scope_requires_exact_canonical_id_but_accepts_case_insensitive_names() {
+        let accounts = load_account_metadata_with_conn(&make_accounts_db()).unwrap();
+        assert!(resolve_account_selectors(&["ews://ews-uuid".into()], &accounts).is_err());
+        assert_eq!(
+            resolve_account_selectors(&["work email".into()], &accounts).unwrap(),
+            ["ews://EWS-UUID"]
+        );
+    }
+
+    #[test]
     fn resolve_account_selectors_matches_name_and_email() {
         let conn = make_accounts_db();
         let accounts = load_account_metadata_with_conn(&conn).expect("accounts metadata");
@@ -392,11 +399,17 @@ mod tests {
     }
 
     #[test]
-    fn normalize_selector_trims_and_lowercases() {
-        assert_eq!(normalize_selector("  WORK EMAIL  "), "work email");
-        assert_eq!(normalize_selector("User@Example.com"), "user@example.com");
-        assert_eq!(normalize_selector(""), "");
-        assert_eq!(normalize_selector("  "), "");
+    fn resolve_account_selectors_trims_and_ignores_ascii_case_for_names_and_emails() {
+        let accounts = load_account_metadata_with_conn(&make_accounts_db()).unwrap();
+        for name in ["  WORK EMAIL  ", "User@Work.Example.Com"] {
+            assert_eq!(
+                resolve_account_selectors(&[name.into()], &accounts).unwrap(),
+                ["ews://EWS-UUID"]
+            );
+        }
+        for empty in ["", "  "] {
+            assert!(resolve_account_selectors(&[empty.into()], &accounts).is_err());
+        }
     }
 
     #[test]
@@ -470,6 +483,7 @@ mod tests {
 
         // Match by account_id
         assert!(selector_matches(&account, "ews://test-uuid"));
+        assert!(!selector_matches(&account, "ews://TEST-UUID"));
 
         // No match
         assert!(!selector_matches(&account, "unknown"));

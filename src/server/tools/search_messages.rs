@@ -416,11 +416,21 @@ fn resolve_account_filter(
         return Ok(None);
     };
 
+    let not_matched = || {
+        MailMcpError::Validation(format!(
+            "Account filter \"{value}\" did not match any available account. \
+             Use list_accounts to see available account names, emails, or IDs."
+        ))
+    };
+
     let id = value.trim();
-    if crate::db::mailbox_account_id(&format!("{id}/")).as_deref() == Some(id)
-        && allowed_account_ids.is_none_or(|ids| ids.iter().any(|allowed| allowed == id))
-    {
-        return Ok(Some(id.to_owned()));
+    if id.contains("://") {
+        if crate::db::mailbox_account_id(&format!("{id}/")).as_deref() == Some(id)
+            && allowed_account_ids.is_none_or(|ids| ids.iter().any(|allowed| allowed == id))
+        {
+            return Ok(Some(id.to_owned()));
+        }
+        return Err(not_matched());
     }
     if account_metadata.is_empty() {
         return Err(MailMcpError::Validation(format!(
@@ -441,13 +451,6 @@ fn resolve_account_filter(
                 .collect(),
         ),
         None => std::borrow::Cow::Borrowed(account_metadata),
-    };
-
-    let not_matched = || {
-        MailMcpError::Validation(format!(
-            "Account filter \"{value}\" did not match any available account. \
-             Use list_accounts to see available account names, emails, or IDs."
-        ))
     };
 
     let resolved =
@@ -1279,6 +1282,13 @@ mod tests {
             Some(id)
         );
         assert!(resolve_account_filter(Some(id), &metadata, Some(&["ews://work".into()])).is_err());
+    }
+
+    #[test]
+    fn canonical_id_outside_scope_never_falls_back_to_a_case_insensitive_alias() {
+        let metadata = make_metadata([("ews://Work", "Work", "work@example.org")]);
+        let allowed = ["ews://Work".to_owned()];
+        assert!(resolve_account_filter(Some("ews://work"), &metadata, Some(&allowed)).is_err());
     }
 
     #[test]

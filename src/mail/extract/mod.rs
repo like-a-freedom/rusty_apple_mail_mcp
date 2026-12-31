@@ -7,8 +7,9 @@ mod archive;
 mod registry;
 mod traits;
 
-pub(crate) use archive::read_zip_entry_bounded;
+pub(crate) use archive::{read_zip_entry_bounded, read_zip_entry_to_string};
 pub use registry::ExtractorRegistry;
+pub(crate) use traits::MAX_DECOMPRESSED_BYTES;
 pub use traits::{ExtractionError, TextExtractor};
 
 use crate::mail::docx::docx_to_markdown;

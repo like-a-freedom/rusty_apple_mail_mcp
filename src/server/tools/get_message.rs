@@ -211,6 +211,9 @@ fn read_content(
                 "Message body file not found or unreadable. Check Mail sync status.",
             ));
         }
+        Err(MailMcpError::Validation(message)) if message.contains("too large to read") => {
+            return Ok(GetMessageResponse::partial(result, message));
+        }
         Err(error) => return Err(error),
     };
     if params.include_attachments_summary {
@@ -644,6 +647,28 @@ mod tests {
         fs::write(&path, format!("{}\n{email}", email.len())).unwrap();
         let error = get_message_with_conn(&config, &repo, &test_locator(), next).unwrap_err();
         assert!(error.to_string().contains("revision mismatch"));
+    }
+
+    #[test]
+    fn oversized_emlx_keeps_metadata_without_reading_payload() {
+        let (_db, repo) = make_test_repo();
+        let home = TempDir::new().unwrap();
+        let config = make_test_config(&home, None);
+        let dir = home.path().join("V10/account-a/INBOX.mbox/Messages");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("1.emlx");
+        fs::write(&path, "32\nMessage-ID: <msg1@mail>\n\nhello\n").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_len(crate::mail::parser::MAX_EMLX_BYTES + 1)
+            .unwrap();
+        let input = serde_json::from_value(serde_json::json!({"message_id":"1"})).unwrap();
+        let response = get_message_with_conn(&config, &repo, &test_locator(), input).unwrap();
+        assert_eq!(response.outcome, ResponseOutcome::Partial);
+        assert_eq!(response.message.unwrap().subject, "Test Subject");
+        assert!(response.guidance.unwrap().contains("too large"));
     }
 
     #[test]

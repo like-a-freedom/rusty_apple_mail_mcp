@@ -191,7 +191,7 @@ fn parse_emlx_internal(path: &Path, payloads: Payloads) -> Result<ParsedEmail, M
             *names.entry(name.to_owned()).or_insert(0usize) += 1;
         }
     }
-    let external = std::cell::LazyCell::new(|| external_files(path));
+    let mut external = None;
     for (index, attachment) in message.attachments().enumerate() {
         let include_attachment_content = match payloads {
             Payloads::Metadata => false,
@@ -207,11 +207,20 @@ fn parse_emlx_internal(path: &Path, payloads: Payloads) -> Result<ParsedEmail, M
         );
 
         let data = attachment.decoded();
-        let file = filename
-            .as_deref()
-            .and_then(sanitize_attachment_filename)
-            .filter(|name| data.is_empty() && names.get(*name) == Some(&1))
-            .and_then(|name| external.as_ref()?.get(name)?.as_deref());
+        let file = if let Some(name) = filename.as_deref().and_then(sanitize_attachment_filename)
+            && data.is_empty()
+            && names.get(name) == Some(&1)
+        {
+            if external.is_none() {
+                external = Some(external_files(path)?);
+            }
+            external
+                .as_ref()
+                .and_then(|files| files.get(name))
+                .and_then(Option::as_deref)
+        } else {
+            None
+        };
         let (size_bytes, content) =
             resolve_attachment_payload(file, data.as_ref(), include_attachment_content)?;
 
@@ -260,26 +269,30 @@ fn resolve_attachment_payload(
 
 // Mail may number attachment directories by MIME part or by attachment.
 // Require one matching filename on each side, even for an exact numeric path.
-fn external_files(emlx_path: &Path) -> Option<HashMap<String, Option<PathBuf>>> {
-    let dir = external_attachments_message_dir(emlx_path)?;
-    let root = dir.parent()?.parent()?;
-    if !crate::mail::locator::is_local_file_tree(root, &dir) {
-        return None;
-    }
+fn external_files(emlx_path: &Path) -> std::io::Result<HashMap<String, Option<PathBuf>>> {
     let mut files = HashMap::new();
+    let Some(dir) = external_attachments_message_dir(emlx_path) else {
+        return Ok(files);
+    };
+    let Some(root) = dir.parent().and_then(Path::parent) else {
+        return Ok(files);
+    };
+    if !dir.try_exists()? || !crate::mail::locator::is_local_file_tree(root, &dir) {
+        return Ok(files);
+    }
     for entry in WalkDir::new(&dir).max_depth(4) {
-        let entry = entry.ok()?;
+        let entry = entry.map_err(std::io::Error::from)?;
         if entry.file_type().is_file()
             && crate::mail::locator::is_local_file_tree(root, entry.path())
+            && let Some(name) = entry.file_name().to_str()
         {
-            let name = entry.file_name().to_str()?.to_owned();
             files
-                .entry(name)
+                .entry(name.to_owned())
                 .and_modify(|candidate| *candidate = None)
                 .or_insert_with(|| Some(entry.into_path()));
         }
     }
-    Some(files)
+    Ok(files)
 }
 
 fn external_attachments_message_dir(emlx_path: &Path) -> Option<PathBuf> {
@@ -660,6 +673,14 @@ Hello, World!
         }
     }
 
+    #[test]
+    fn external_lookup_propagates_directory_errors() {
+        let home = TempDir::new().unwrap();
+        fs::write(home.path().join("Attachments"), b"not a directory").unwrap();
+        let err = external_files(&home.path().join("Messages/1.emlx")).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotADirectory);
+    }
+
     #[cfg(unix)]
     #[test]
     fn external_attachment_when_symlink_leaves_mailbox_then_withholds_bytes() {
@@ -673,7 +694,7 @@ Hello, World!
         std::os::unix::fs::symlink(&outside, dir.join("notes.txt")).unwrap();
         assert!(
             external_files(&messages.join("1.emlx"))
-                .is_none_or(|files| !files.contains_key("notes.txt"))
+                .is_ok_and(|files| !files.contains_key("notes.txt"))
         );
     }
 

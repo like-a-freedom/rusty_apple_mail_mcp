@@ -289,13 +289,8 @@ You can also scope logs per module/crate:
 - `rusty_apple_mail_mcp=trace,rusqlite=warn`
 - `info,rmcp=warn`
 
-When `RUST_LOG` enables `debug` for this crate, `search_messages` logs timing breakdowns to stderr, including:
-
-- total matched rows
-- SQL query time
-- metadata hydration time from SQLite
-- body preview fallback time
-- total request time
+Search debug logs report the number of returned rows and whether another page exists.
+MCP tool completion logs record the tool, outcome and elapsed time.
 
 ### Account scoping
 
@@ -400,6 +395,8 @@ Use `has_more` and `next_offset` with unchanged filters for live search pages.
 `include_total` counts matching rows in the same SQLite snapshot as that page. Sync can change later pages.
 For bodies and attachments, a complete window means all available text was delivered.
 Check extraction limitations separately, including XLSX coverage of only `xl/worksheets/sheet1.xml`.
+PowerPoint extraction follows the slide list in presentation order and skips unreferenced files.
+The combined XML read budget for a presentation is 32 MiB.
 
 ### Token efficiency
 

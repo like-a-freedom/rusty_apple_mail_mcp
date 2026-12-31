@@ -37,7 +37,7 @@ Scope is the startup allowlist and applies to every later call. Pass it with
 top-level `--account` is a deprecated alias of the same thing. The `--account` flag on `search`
 filters a single call; Scope applies to all of them.
 
-Run `list-accounts` before you use any account ID or mailbox name. Use the canonical
+Run `list-accounts` before you use any account ID or mailbox name. Use the exact case of the canonical
 `account_id` for `search --account` when names or email addresses are unavailable.
 
 Done when: Scope and Filter stay distinct, and every account or mailbox selector came from
@@ -89,6 +89,7 @@ Attachment IDs come from `get-message` output and look like `{message_id}:{index
 `window.complete` describes delivery. The extracted text can still be lossy, so read
 `window.extraction_limitations` separately. A PDF, PPTX or XLSX can return `partial`
 with `complete: true` and no next offset. Report the limitation and stop paging.
+PPTX text follows presentation order and excludes unreferenced slides. The XML budget is 32 MiB.
 For XLSX only `xl/worksheets/sheet1.xml` is extracted. It can differ from the first visible sheet.
 External filenames must be unique in both the message and its attachment directory.
 Report ambiguous files as unavailable.
