@@ -1,7 +1,7 @@
 //! Timestamp epoch detection helpers for Apple Mail `SQLite` data.
 
-use chrono::{Datelike, TimeZone, Utc};
 use rusqlite::{Connection, OptionalExtension};
+use time::OffsetDateTime;
 
 use crate::error::MailMcpError;
 
@@ -29,11 +29,13 @@ pub fn detect_epoch_offset_seconds(conn: &Connection) -> Result<i64, MailMcpErro
 }
 
 fn infer_epoch_offset_from_sample(sample: i64) -> i64 {
-    let now = Utc::now().timestamp();
-    let unix_year = Utc.timestamp_opt(sample, 0).single().map(|dt| dt.year());
-    let coredata_year = Utc
-        .timestamp_opt(sample + COREDATA_EPOCH_OFFSET, 0)
-        .single()
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    let unix_year = OffsetDateTime::from_unix_timestamp(sample)
+        .ok()
+        .map(|dt| dt.year());
+    let coredata_year = sample
+        .checked_add(COREDATA_EPOCH_OFFSET)
+        .and_then(|value| OffsetDateTime::from_unix_timestamp(value).ok())
         .map(|dt| dt.year());
 
     let unix_plausible = unix_year.is_some_and(|year| (1990..=2100).contains(&year));
@@ -43,9 +45,11 @@ fn infer_epoch_offset_from_sample(sample: i64) -> i64 {
         (false, true) => COREDATA_EPOCH_OFFSET,
         (true, false) => 0,
         _ => {
-            let unix_distance = (sample - now).abs();
-            let core_distance = (sample + COREDATA_EPOCH_OFFSET - now).abs();
-            if core_distance < unix_distance {
+            let unix_distance = sample.abs_diff(now);
+            let core_distance = i128::from(sample)
+                .saturating_add(i128::from(COREDATA_EPOCH_OFFSET))
+                .abs_diff(i128::from(now));
+            if core_distance < u128::from(unix_distance) {
                 COREDATA_EPOCH_OFFSET
             } else {
                 0

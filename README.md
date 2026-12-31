@@ -229,6 +229,9 @@ The server looks for `config.yaml` in two locations (first found wins):
 1. Next to the binary, in the same directory as the executable
 2. The home config at `~/.config/rusty_apple_mail_mcp/config.yaml`
 
+An unreadable file, invalid YAML or unknown key stops startup with exit 5. This prevents a broken
+account allowlist from silently granting access to all accounts.
+
 Copy `config.example.yaml` to one of these locations and fill in your values:
 
 ```bash

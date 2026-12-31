@@ -44,7 +44,7 @@ impl MailConfigBuilder {
     }
 
     pub fn build(self) -> Result<MailConfig, MailMcpError> {
-        let yaml = YamlConfig::load().unwrap_or_default();
+        let yaml = YamlConfig::try_load()?.unwrap_or_default();
 
         let mail_directory = match self.mail_directory {
             Some(path) => path,

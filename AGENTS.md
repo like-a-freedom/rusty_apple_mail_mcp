@@ -106,12 +106,12 @@ cargo doc --no-deps  # Docs must build without warnings
 | schemars | JSON Schema generation from Rust types (paired with serde) |
 | tracing + tracing-subscriber | Structured logging |
 | rusqlite | SQLite access for Apple Mail envelope index |
-| chrono | Date/time handling (with serde feature) |
+| time | UTC timestamps and calendar dates |
+| serde-saphyr | YAML configuration and skill frontmatter |
 | clap | CLI argument parsing |
 | mail-parser | Email message parsing (emlx) |
 | dirs | Platform-specific home directory resolution |
 | walkdir | Filesystem recursion for mailbox discovery |
-| lru | LRU cache for message/attachment lookups |
 | scraper | HTML email content extraction |
 | zip | .docx support (deflate feature only) |
 | quick-xml | .xlsx support (serialize feature) |

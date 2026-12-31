@@ -3,6 +3,7 @@ use std::path::PathBuf;
 const CONFIG_FILENAME: &str = "config.yaml";
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct YamlConfig {
     pub apple_mail_dir: Option<String>,
     pub apple_mail_version: Option<String>,
@@ -11,20 +12,42 @@ pub struct YamlConfig {
 }
 
 impl YamlConfig {
+    /// Best-effort configuration for callers of the legacy optional API.
     pub fn load() -> Option<Self> {
-        Self::load_from_path().or_else(Self::load_from_home)
+        Self::try_load().ok().flatten()
     }
 
-    fn load_from_path() -> Option<Self> {
-        let path = Self::config_path()?;
-        let content = std::fs::read_to_string(&path).ok()?;
-        serde_yaml::from_str(&content).ok()
+    // Only absence allows fallback. An unreadable or malformed allowlist must
+    // never turn a restricted launch into an unrestricted one.
+    pub(super) fn try_load() -> Result<Option<Self>, crate::error::MailMcpError> {
+        for path in [Self::config_path(), Self::config_path_home()]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(config) = Self::read(&path)? {
+                return Ok(Some(config));
+            }
+        }
+        Ok(None)
     }
 
-    fn load_from_home() -> Option<Self> {
-        let path = Self::config_path_home()?;
-        let content = std::fs::read_to_string(&path).ok()?;
-        serde_yaml::from_str(&content).ok()
+    fn read(path: &std::path::Path) -> Result<Option<Self>, crate::error::MailMcpError> {
+        use crate::error::MailMcpError;
+        let yaml = match std::fs::read_to_string(path) {
+            Ok(content) => content,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && !path.is_symlink() => {
+                return Ok(None);
+            }
+            Err(error) => {
+                return Err(MailMcpError::Config(format!(
+                    "Cannot read {} ({error})",
+                    path.display()
+                )));
+            }
+        };
+        serde_saphyr::from_str(&yaml).map(Some).map_err(|_| MailMcpError::Config(format!(
+            "Invalid configuration in {}. Check YAML syntax and supported keys in config.example.yaml.", path.display()
+        )))
     }
 
     fn config_path() -> Option<PathBuf> {
@@ -57,6 +80,16 @@ pub fn expand_tilde(path: &str) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn yaml_preserves_unicode_nulls_aliases_and_comments() {
+        let config: super::YamlConfig = serde_saphyr::from_str(
+            "apple_mail_dir: &path '/Почта/Inbox' # local path\napple_mail_account: *path\nlog_level: null\n"
+        ).expect("YAML compatibility");
+        assert_eq!(config.apple_mail_dir.as_deref(), Some("/Почта/Inbox"));
+        assert_eq!(config.apple_mail_account, config.apple_mail_dir);
+        assert!(config.log_level.is_none());
+    }
+
     use super::*;
     use tempfile::TempDir;
 
@@ -77,7 +110,7 @@ apple_mail_version: "V9"
 apple_mail_account: "Work Email"
 log_level: "debug"
 "#;
-        let config: YamlConfig = serde_yaml::from_str(yaml).expect("valid yaml");
+        let config: YamlConfig = serde_saphyr::from_str(yaml).expect("valid yaml");
         assert_eq!(config.apple_mail_dir.as_deref(), Some("/custom/mail"));
         assert_eq!(config.apple_mail_version.as_deref(), Some("V9"));
         assert_eq!(config.apple_mail_account.as_deref(), Some("Work Email"));
@@ -89,7 +122,7 @@ log_level: "debug"
         let yaml = r#"
 apple_mail_version: "V8"
 "#;
-        let config: YamlConfig = serde_yaml::from_str(yaml).expect("partial yaml");
+        let config: YamlConfig = serde_saphyr::from_str(yaml).expect("partial yaml");
         assert!(config.apple_mail_dir.is_none());
         assert_eq!(config.apple_mail_version.as_deref(), Some("V8"));
         assert!(config.apple_mail_account.is_none());
@@ -98,7 +131,7 @@ apple_mail_version: "V8"
 
     #[test]
     fn yaml_config_loads_empty_yaml() {
-        let config: YamlConfig = serde_yaml::from_str("").expect("empty yaml");
+        let config: YamlConfig = serde_saphyr::from_str("").expect("empty yaml");
         assert_eq!(config, YamlConfig::default());
     }
 
@@ -127,19 +160,9 @@ apple_mail_version: "V8"
         )
         .expect("write config");
 
-        // Temporarily override HOME to point to our temp dir
-        let original_home = std::env::var("HOME").ok();
-        unsafe {
-            std::env::set_var("HOME", temp_dir.path());
-        }
-
-        let config = YamlConfig::load().expect("should load from home config");
+        let config = YamlConfig::read(&config_dir.join(CONFIG_FILENAME))
+            .unwrap()
+            .unwrap();
         assert_eq!(config.apple_mail_version.as_deref(), Some("V9"));
-
-        // Restore HOME
-        match original_home {
-            Some(home) => unsafe { std::env::set_var("HOME", home) },
-            None => unsafe { std::env::remove_var("HOME") },
-        }
     }
 }

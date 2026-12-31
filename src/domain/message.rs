@@ -1,8 +1,8 @@
 //! Domain types for email messages.
 
-use chrono::{DateTime, TimeZone, Utc};
 use schemars::JsonSchema;
 use serde::Serialize;
+use time::OffsetDateTime;
 
 use crate::db::MessageRow;
 use crate::domain::attachment::AttachmentMeta;
@@ -23,11 +23,15 @@ use crate::domain::percent_decode_lossy;
 /// Compact ISO 8601 string without seconds (e.g. `2024-09-15T00:00Z`)
 #[must_use]
 pub fn timestamp_to_iso(ts: i64, epoch_offset_s: i64) -> String {
-    let unix_ts = ts + epoch_offset_s;
-    Utc.timestamp_opt(unix_ts, 0).single().map_or_else(
-        || format!("invalid_ts:{ts}"),
-        |dt: DateTime<Utc>| dt.format("%Y-%m-%dT%H:%MZ").to_string(),
-    )
+    ts.checked_add(epoch_offset_s)
+        .and_then(|value| OffsetDateTime::from_unix_timestamp(value).ok())
+        .and_then(|date| {
+            date.format(time::macros::format_description!(
+                "[year]-[month]-[day]T[hour]:[minute]Z"
+            ))
+            .ok()
+        })
+        .unwrap_or_else(|| format!("invalid_ts:{ts}"))
 }
 
 /// Extract display name from a mailbox URL with percent-decoding.
@@ -192,6 +196,17 @@ impl MessageFull {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn timestamp_formats_preserve_utc_minutes_and_reject_overflow() {
+        assert_eq!(super::timestamp_to_iso(0, 0), "1970-01-01T00:00Z");
+        assert_eq!(super::timestamp_to_iso(-1, 0), "1969-12-31T23:59Z");
+        assert_eq!(super::timestamp_to_iso(0, 978_307_200), "2001-01-01T00:00Z");
+        assert_eq!(
+            super::timestamp_to_iso(i64::MAX, 1),
+            format!("invalid_ts:{}", i64::MAX)
+        );
+    }
+
     use super::*;
     use crate::db::COREDATA_EPOCH_OFFSET;
 

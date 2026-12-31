@@ -39,6 +39,9 @@ A structured error carries `error_kind`, `message`, and `guidance`.
 - Broaden the query only after `outcome: "not_found"` on a first Page (offset 0) proves the current
   evidence path failed. A `not_found` at a nonzero offset closes the traversal: restart at offset 0
   with the same filters instead.
+- A malformed, unreadable or unknown-key `config.yaml` stops mail commands with `config_error`
+  and exit 5. Check the file beside the executable first, then the home configuration.
+  Correct the account scope before retrying.
 - Retry a database lock after a delay. A SQLite open failure can also surface as
   `internal_error`. Check the exact path and read permissions before retrying.
 - Account IDs in Scope and account Filters are literal. Use the spelling from discovery.

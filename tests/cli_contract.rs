@@ -1477,3 +1477,32 @@ mod mcp_stdio {
         assert_eq!(reply["error"]["code"], -32600);
     }
 }
+
+#[test]
+fn invalid_yaml_scope_cannot_fall_back_to_unrestricted_mail() {
+    let (home, directory, version) = seed_mail();
+    let folder = home.path().join(".config/rusty_apple_mail_mcp");
+    std::fs::create_dir_all(&folder).unwrap();
+    for invalid in ["apple_mail_account: [private", "apple_mail_acount: private"] {
+        std::fs::write(folder.join("config.yaml"), invalid).unwrap();
+        let reply = cli()
+            .env_clear()
+            .env("HOME", home.path())
+            .args([
+                "--mail-directory",
+                &directory,
+                "--mail-version",
+                &version,
+                "list-accounts",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(reply.status.code(), Some(5));
+        assert!(reply.stdout.is_empty());
+        let stderr = String::from_utf8(reply.stderr).unwrap();
+        assert!(!stderr.contains("private"));
+        let error: serde_json::Value =
+            serde_json::from_str(stderr.lines().last().unwrap()).unwrap();
+        assert_eq!(error["error_kind"], "config_error");
+    }
+}

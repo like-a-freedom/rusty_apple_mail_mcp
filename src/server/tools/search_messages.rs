@@ -264,9 +264,9 @@ impl From<SearchMessagesOutput> for SearchMessagesResponse {
 
 /// Parse a date string (YYYY-MM-DD) to Unix timestamp (start of day UTC).
 fn parse_date(date_str: &str) -> Option<i64> {
-    use chrono::NaiveDate;
-    let date = NaiveDate::parse_from_str(date_str, "%Y-%m-%d").ok()?;
-    Some(date.and_hms_opt(0, 0, 0)?.and_utc().timestamp())
+    let format = time::macros::format_description!("[year]-[month]-[day]");
+    let date = time::Date::parse(date_str, format).ok()?;
+    Some(date.midnight().assume_utc().unix_timestamp())
 }
 
 fn preview_text(body: &str) -> String {
@@ -332,17 +332,11 @@ fn parse_date_range(params: &SearchMessagesInput) -> Result<(Option<i64>, Option
     };
 
     let date_to_ts = match params.date_to.as_deref() {
-        Some(date_str) => {
-            use chrono::NaiveDate;
-            let date = NaiveDate::parse_from_str(date_str, "%Y-%m-%d")
-                .map_err(|_| format!("Invalid date_to format: {date_str}. Expected YYYY-MM-DD"))?;
-            Some(
-                date.and_hms_opt(23, 59, 59)
-                    .ok_or_else(|| format!("Could not compute end-of-day for {date_str}"))?
-                    .and_utc()
-                    .timestamp(),
-            )
-        }
+        Some(date_str) => Some(
+            parse_date(date_str).ok_or_else(|| {
+                format!("Invalid date_to format: {date_str}. Expected YYYY-MM-DD")
+            })? + 86_399,
+        ),
         None => None,
     };
 
@@ -677,6 +671,16 @@ fn run_search_sync(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn date_parser_preserves_calendar_dates() {
+        assert_eq!(super::parse_date("1970-01-01"), Some(0));
+        assert_eq!(super::parse_date("2000-02-29"), Some(951782400));
+        assert_eq!(super::parse_date("2024-02-29"), Some(1709164800));
+        assert_eq!(super::parse_date("1900-02-29"), None);
+        assert_eq!(super::parse_date("2023-02-29"), None);
+        assert_eq!(super::parse_date("2024-13-01"), None);
+    }
+
     use super::*;
     use crate::config::MailConfig;
     use crate::db::MessageRow;

@@ -138,7 +138,7 @@ fn build_catalog() -> Result<Vec<Skill>, String> {
 fn parse_frontmatter(content: &str) -> Result<Frontmatter, MailMcpError> {
     let block = frontmatter_block(content)
         .ok_or_else(|| packaging_defect("bundled skill document has no YAML frontmatter"))?;
-    serde_yaml::from_str(block).map_err(|err| {
+    serde_saphyr::from_str(block).map_err(|err| {
         packaging_defect(&format!("bundled skill frontmatter is not parsable: {err}"))
     })
 }
