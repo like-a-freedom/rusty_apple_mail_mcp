@@ -340,8 +340,10 @@ fn get_message_and_attachment_out_of_scope_match_not_found_exit_code_and_envelop
 
 #[test]
 fn list_accounts_prints_json_on_stdout_and_exits_zero() {
-    let (_temp_dir, mail_directory, mail_version) = seed_mail();
+    let (home, mail_directory, mail_version) = seed_mail();
     let output = cli()
+        .env_clear()
+        .env("HOME", home.path())
         .args([
             "--mail-directory",
             &mail_directory,
@@ -411,10 +413,8 @@ fn search_without_matches_reports_not_found_with_guidance() {
 
 #[test]
 fn list_accounts_without_a_mail_directory_exits_five() {
-    let output = cli()
-        .args(["--mail-directory", "/nonexistent/mail/dir", "list-accounts"])
-        .output()
-        .expect("run cli");
+    let home = TempDir::new().expect("empty home");
+    let output = accounts_cli(home.path(), &["list-accounts"]);
     assert_eq!(output.status.code(), Some(5));
     assert!(output.stdout.is_empty());
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1410,6 +1410,7 @@ mod mcp_stdio {
     impl Session {
         fn start() -> Self {
             let (home, directory, version) = seed_mail();
+            seed_accounts_db(home.path());
             let mut child = cli()
                 .env_clear()
                 .env("HOME", home.path())
@@ -1529,11 +1530,36 @@ mod mcp_stdio {
     }
 
     #[test]
+    fn unscoped_account_filter_uses_discovery_metadata_over_stdio() {
+        let mut server = Session::start();
+        let reply = server.request("tools/call", json!({"name":"list_accounts","arguments":{}}));
+        let accounts = reply["result"]["structuredContent"]["accounts"]
+            .as_array()
+            .expect("accounts");
+        let account = accounts
+            .iter()
+            .find(|row| row["account_id"] == "imap://account-a")
+            .expect("account");
+        for key in ["account_name", "email"] {
+            let filter = account[key].as_str().expect("metadata");
+            let reply = server.request(
+                "tools/call",
+                json!({"name":"search_messages","arguments":{"account":filter}}),
+            );
+            assert_eq!(
+                reply["result"]["structuredContent"]["messages"][0]["id"],
+                "1"
+            );
+        }
+    }
+
+    #[test]
     fn direct_calls_separate_protocol_and_execution_errors() {
         let mut server = Session::start();
         for args in [
             json!({"name":"get_message","arguments":{"message_id":"99999"}}),
             json!({"name":"get_message","arguments":{"message_id":"1", "limit":0}}),
+            json!({"name":"get_message","arguments":{"message_id":"1", "include_body":false, "offset":1}}),
             json!({"name":"search_messages","arguments":{"subject_query":"Q3", "searchText":"bad"}}),
             json!({"name":"search_messages","arguments":{"mailbox":"  "}}),
             json!({"name":"search_messages","arguments":{"limit":0,"sender":"alice"}}),
@@ -2079,4 +2105,45 @@ fn unreadable_accounts_metadata_does_not_weaken_scope_or_break_canonical_filters
         assert!(!output.status.success());
         assert!(output.stdout.is_empty());
     }
+}
+
+// Exercise startup in a child with isolated HOME, independent of the developer's Scope.
+#[test]
+fn build_config_uses_cli_mail_directory() {
+    let (home, _, _) = seed_mail();
+    let output = cli()
+        .env_clear()
+        .env("HOME", home.path())
+        .env("APPLE_MAIL_DIR", home.path().join("missing"))
+        .arg("--mail-directory")
+        .arg(home.path())
+        .arg("list-accounts")
+        .output()
+        .expect("CLI");
+    assert!(output.status.success(), "{output:?}");
+}
+
+#[test]
+fn build_config_uses_cli_mail_version() {
+    let (home, _, _) = seed_mail();
+    std::fs::rename(home.path().join("V10"), home.path().join("V8")).expect("nondefault version");
+    let output = accounts_cli(home.path(), &["--mail-version", "V8", "list-accounts"]);
+    assert!(output.status.success(), "{output:?}");
+}
+
+#[test]
+fn build_config_works_with_directory_only() {
+    let (home, _, _) = seed_mail();
+    let output = accounts_cli(home.path(), &["list-accounts"]);
+    let list: serde_json::Value = serde_json::from_slice(&output.stdout).expect("accounts");
+    assert_eq!(list["accounts"].as_array().expect("all accounts").len(), 2);
+}
+
+#[test]
+fn build_config_fails_on_empty_mail_version() {
+    let (home, _, _) = seed_mail();
+    let output = accounts_cli(home.path(), &["--mail-version", "", "list-accounts"]);
+    assert_eq!(output.status.code(), Some(5), "{output:?}");
+    let error: serde_json::Value = serde_json::from_slice(&output.stderr).expect("error");
+    assert_eq!(error["error_kind"], "config_error");
 }
