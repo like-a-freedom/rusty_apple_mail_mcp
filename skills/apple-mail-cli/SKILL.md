@@ -61,6 +61,9 @@ the evidence is too thin.
 `--participant` matches To and CC addresses. `--mailbox` matches a literal substring of
 the stored URL. Keep encoded characters such as `%20` and underscores as listed.
 
+Dates use UTC. If the index has no dates yet, retry after Mail syncs the first dated
+message. The reader then uses that index’s date convention for filters and output.
+
 By default `--subject-query` is split into tokens and punctuation and spacing are ignored. Pass
 `--subject-match literal` to match the query as one exact substring, keeping brackets, `%`, `_` and
 `\` as plain text. Literal mode needs a non-blank query, never falls back to tokens, and is not a

@@ -2,7 +2,7 @@
 
 use crate::db::accounts::{AccountListing, AccountRow};
 use crate::db::connection::{DatabaseFile, restrict_sql};
-use crate::db::epoch::detect_epoch_offset_seconds;
+use crate::db::epoch::IndexEpoch;
 use crate::db::mailboxes::{count_messages_in_mailbox, list_mailboxes};
 use crate::db::messages::{
     MessageRow, SearchFilters, SubjectCriterion, count_messages_by_criterion, get_message_by_id,
@@ -19,7 +19,7 @@ use std::sync::Mutex;
 /// Keep the index identity and epoch between calls, without retaining WAL locks.
 pub(crate) struct MailIndex {
     file: DatabaseFile,
-    epoch_offset: i64,
+    epoch_offset: IndexEpoch,
 }
 
 impl MailIndex {
@@ -29,7 +29,7 @@ impl MailIndex {
 
     fn open(path: &Path) -> Result<(Self, Connection), MailMcpError> {
         let (file, conn) = DatabaseFile::open(path)?;
-        let epoch_offset = detect_epoch_offset_seconds(&conn)?;
+        let epoch_offset = IndexEpoch::detect(&conn)?;
         file.verify()?;
         Ok((Self { file, epoch_offset }, conn))
     }
@@ -41,7 +41,8 @@ impl MailIndex {
         let repo = SqliteMailRepository {
             conn: Mutex::new(self.file.connect()?),
             file: None,
-            epoch_offset: self.epoch_offset,
+            // The request reader shares the observed epoch with later requests.
+            epoch_offset: self.epoch_offset.clone(),
         };
         let result = read(&repo);
         drop(repo);
@@ -58,7 +59,7 @@ impl MailIndex {
 pub struct SqliteMailRepository {
     conn: Mutex<Connection>,
     file: Option<DatabaseFile>,
-    epoch_offset: i64,
+    epoch_offset: IndexEpoch,
 }
 
 impl SqliteMailRepository {
@@ -83,7 +84,7 @@ impl SqliteMailRepository {
     /// Fails if SQLite cannot apply the policy or read message dates.
     pub fn from_connection(mut conn: Connection) -> Result<Self, MailMcpError> {
         restrict_sql(&mut conn)?;
-        let epoch_offset = detect_epoch_offset_seconds(&conn)?;
+        let epoch_offset = IndexEpoch::detect(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
             file: None,
@@ -115,7 +116,7 @@ impl SqliteMailRepository {
 
     /// Get the detected epoch offset.
     pub fn epoch_offset(&self) -> i64 {
-        self.epoch_offset
+        self.epoch_offset.cached().unwrap_or_default()
     }
 
     /// Get a reference to the underlying SQLite connection mutex.
@@ -145,7 +146,7 @@ impl MailRepository for SqliteMailRepository {
         params: SearchParams,
         subject: Option<&SubjectCriterion>,
     ) -> Result<Vec<MessageRow>, MailMcpError> {
-        let (criterion, filters) = resolve_criterion(&params, subject);
+        let (criterion, filters) = resolve_criterion(&params, subject, &self.epoch_offset);
         self.read(|conn| search_messages_by_criterion(conn, criterion.as_ref(), &filters))
     }
 
@@ -155,7 +156,7 @@ impl MailRepository for SqliteMailRepository {
         subject: Option<&SubjectCriterion>,
         include_total: bool,
     ) -> Result<MessagePage, MailMcpError> {
-        let (criterion, filters) = resolve_criterion(&params, subject);
+        let (criterion, filters) = resolve_criterion(&params, subject, &self.epoch_offset);
         let (rows, total_matches) = self.read(|conn| {
             search_page_by_criterion(conn, criterion.as_ref(), &filters, include_total)
         })?;
@@ -170,12 +171,23 @@ impl MailRepository for SqliteMailRepository {
         params: &SearchParams,
         subject: Option<&SubjectCriterion>,
     ) -> Result<u64, MailMcpError> {
-        let (criterion, filters) = resolve_criterion(params, subject);
+        let (criterion, filters) = resolve_criterion(params, subject, &self.epoch_offset);
         self.read(|conn| count_messages_by_criterion(conn, criterion.as_ref(), &filters))
     }
 
     fn get_message(&self, id: i64) -> Result<Option<MessageRow>, MailMcpError> {
-        self.read(|conn| get_message_by_id(conn, id))
+        self.read(|conn| {
+            if self.epoch_offset.cached().is_some() {
+                return get_message_by_id(conn, id);
+            }
+            let tx = conn.transaction()?;
+            let row = get_message_by_id(&tx, id)?;
+            if row.is_some() {
+                self.epoch_offset.observe(&tx)?;
+            }
+            tx.commit()?;
+            Ok(row)
+        })
     }
 
     fn get_recipients(&self, message_id: i64) -> Result<Vec<(String, i32)>, MailMcpError> {
@@ -195,7 +207,10 @@ impl MailRepository for SqliteMailRepository {
     }
 
     fn detect_epoch_offset(&self) -> Result<i64, MailMcpError> {
-        Ok(self.epoch_offset)
+        match self.epoch_offset.cached() {
+            Some(offset) => Ok(offset),
+            None => self.read(|conn| self.epoch_offset.observe(conn)),
+        }
     }
 
     fn address_exists(&self, address: &str) -> Result<bool, MailMcpError> {
@@ -327,11 +342,14 @@ impl dyn MailRepository + '_ {
             let page = self.search_messages_page(params, subject, total)?;
             return SearchRead::hydrate(page, visible, |ids| self.get_message_metadata(ids));
         };
-        let (criterion, filters) = resolve_criterion(&params, subject);
+        let (criterion, filters) = resolve_criterion(&params, subject, &sqlite.epoch_offset);
         sqlite.read(|conn| {
             let tx = conn.transaction()?;
             let (rows, total_matches) =
                 super::messages::select_snapshot(&tx, criterion.as_ref(), &filters, total)?;
+            if !rows.is_empty() {
+                sqlite.epoch_offset.observe(&tx)?;
+            }
             let result = SearchRead::hydrate(
                 MessagePage {
                     rows,
@@ -364,6 +382,7 @@ impl dyn MailRepository + '_ {
             let Some(row) = get_message_by_id(&tx, id)?.filter(allowed) else {
                 return Ok(None);
             };
+            sqlite.epoch_offset.observe(&tx)?;
             let recipients = get_recipients(&tx, id)?;
             tx.commit()?;
             Ok(Some(MessageRead { row, recipients }))
@@ -403,6 +422,7 @@ impl SearchRead {
 fn resolve_criterion<'a>(
     params: &'a SearchParams,
     subject: Option<&SubjectCriterion>,
+    epoch: &'a IndexEpoch,
 ) -> (Option<SubjectCriterion>, SearchFilters<'a>) {
     let criterion = subject.cloned().or_else(|| {
         params
@@ -411,6 +431,7 @@ fn resolve_criterion<'a>(
             .map(|text| SubjectCriterion::Tokens(text.to_string()))
     });
     let filters = SearchFilters {
+        epoch: Some(epoch),
         date_from: params.date_from,
         date_to: params.date_to,
         sender: params.sender.as_deref(),

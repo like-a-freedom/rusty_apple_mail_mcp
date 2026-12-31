@@ -1,6 +1,8 @@
 //! Timestamp epoch detection helpers for Apple Mail `SQLite` data.
 
-use rusqlite::{Connection, OptionalExtension};
+use std::sync::{Arc, OnceLock};
+
+use rusqlite::Connection;
 use time::OffsetDateTime;
 
 use crate::error::MailMcpError;
@@ -16,16 +18,43 @@ pub const COREDATA_EPOCH_OFFSET: i64 = 978_307_200;
 ///
 /// Returns [`MailMcpError::Sqlite`] if the query fails.
 pub fn detect_epoch_offset_seconds(conn: &Connection) -> Result<i64, MailMcpError> {
-    let sample: Option<i64> = conn
-        .query_row(
-            "SELECT MAX(COALESCE(date_received, date_sent)) FROM messages",
-            [],
-            |row| row.get(0),
-        )
-        .optional()?
-        .flatten();
+    Ok(observed_offset(conn)?.unwrap_or_default())
+}
 
-    Ok(sample.map_or(0, infer_epoch_offset_from_sample))
+fn observed_offset(conn: &Connection) -> Result<Option<i64>, MailMcpError> {
+    let sample: Option<i64> = conn.query_row(
+        "SELECT MAX(COALESCE(date_received, date_sent)) FROM messages",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(sample.map(infer_epoch_offset_from_sample))
+}
+
+/// Connections to the same index share the first observed date convention.
+/// An empty or undated index cannot establish Unix time.
+#[derive(Debug, Clone, Default)]
+pub(super) struct IndexEpoch(Arc<OnceLock<i64>>);
+
+impl IndexEpoch {
+    pub(super) fn detect(conn: &Connection) -> Result<Self, MailMcpError> {
+        let epoch = Self::default();
+        epoch.observe(conn)?;
+        Ok(epoch)
+    }
+
+    pub(super) fn cached(&self) -> Option<i64> {
+        self.0.get().copied()
+    }
+
+    pub(super) fn observe(&self, conn: &Connection) -> Result<i64, MailMcpError> {
+        if let Some(offset) = self.cached() {
+            return Ok(offset);
+        }
+        let Some(offset) = observed_offset(conn)? else {
+            return Ok(0);
+        };
+        Ok(*self.0.get_or_init(|| offset))
+    }
 }
 
 fn infer_epoch_offset_from_sample(sample: i64) -> i64 {

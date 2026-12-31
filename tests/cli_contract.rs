@@ -1409,7 +1409,10 @@ mod mcp_stdio {
 
     impl Session {
         fn start() -> Self {
-            let (home, directory, version) = seed_mail();
+            Self::with_mail(seed_mail())
+        }
+
+        fn with_mail((home, directory, version): (TempDir, String, String)) -> Self {
             seed_accounts_db(home.path());
             let mut child = cli()
                 .env_clear()
@@ -1527,6 +1530,40 @@ mod mcp_stdio {
             serde_json::from_str::<Value>(text).unwrap(),
             result["structuredContent"]
         );
+    }
+
+    #[test]
+    fn first_dates_after_initial_mail_sync_agree_with_the_search_filter() {
+        let mail = seed_mail();
+        let db = mail.0.path().join("V10/MailData/Envelope Index");
+        let writer = make_test_db(&db);
+        writer
+            .execute("UPDATE messages SET date_sent=NULL, date_received=NULL", [])
+            .expect("undated rows");
+        let mut server = Session::with_mail(mail);
+        let inventory =
+            server.request("tools/call", json!({"name":"list_accounts","arguments":{}}));
+        assert_eq!(
+            inventory["result"]["structuredContent"]["outcome"],
+            "success"
+        );
+        writer
+            .execute(
+                "UPDATE messages SET date_sent=748051200, date_received=748051200 WHERE ROWID=1",
+                [],
+            )
+            .expect("sync");
+        let page = server.request("tools/call",json!({"name":"search_messages","arguments":{"date_from":"2024-09-15","date_to":"2024-09-15","include_total":true}}));
+        let content = &page["result"]["structuredContent"];
+        assert_eq!(content["total_matches"], 1);
+        assert_eq!(content["messages"][0]["date_sent"], "2024-09-15T00:00Z");
+        let detail = server.request(
+            "tools/call",
+            json!({"name":"get_message","arguments":{"message_id":"1","include_recipients":true}}),
+        );
+        let message = &detail["result"]["structuredContent"]["message"];
+        assert_eq!(message["date_received"], "2024-09-15T00:00Z");
+        assert_eq!(message["date_sent"], content["messages"][0]["date_sent"]);
     }
 
     #[test]

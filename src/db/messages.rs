@@ -130,6 +130,8 @@ pub fn tokenize(input: &str) -> Vec<String> {
 /// Page query and any later count query.
 #[derive(Debug, Clone, Default)]
 pub struct SearchFilters<'a> {
+    /// Share the reader's date convention between selection and presentation.
+    pub(super) epoch: Option<&'a super::epoch::IndexEpoch>,
     /// Inclusive lower bound on the receive date, in Unix seconds.
     pub date_from: Option<i64>,
     /// Inclusive upper bound on the receive date, in Unix seconds.
@@ -174,6 +176,7 @@ pub fn search_messages(
 ) -> Result<Vec<MessageRow>, MailMcpError> {
     let subject = subject_query.map(|text| SubjectCriterion::Tokens(text.to_string()));
     let filters = SearchFilters {
+        epoch: None,
         date_from,
         date_to,
         sender,
@@ -213,7 +216,10 @@ fn build_search_predicate(
         ..
     } = *filters;
     let epoch_offset = if date_from.is_some() || date_to.is_some() {
-        detect_epoch_offset_seconds(conn)?
+        match filters.epoch {
+            Some(epoch) => epoch.observe(conn)?,
+            None => detect_epoch_offset_seconds(conn)?,
+        }
     } else {
         0
     };
@@ -795,15 +801,10 @@ mod tests {
 
         fn filters<'a>(account: Option<&'a str>, mailbox: Option<&'a str>) -> SearchFilters<'a> {
             SearchFilters {
-                date_from: None,
-                date_to: None,
-                sender: None,
-                participant: None,
                 account,
-                allowed_accounts: None,
                 mailbox,
                 limit: 20,
-                offset: 0,
+                ..SearchFilters::default()
             }
         }
 
