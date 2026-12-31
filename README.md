@@ -1,501 +1,251 @@
-# Rusty Apple Mail MCP Server
+<h1 align="center">Rusty Apple Mail MCP</h1>
 
-![Rust 2024](https://img.shields.io/badge/rust-2024-orange?style=flat-square&logo=rust)
-![Protocol MCP](https://img.shields.io/badge/protocol-MCP-6f42c1?style=flat-square)
-![Transport stdio](https://img.shields.io/badge/transport-stdio%20%7C%20CLI-0a7ea4?style=flat-square)
-![Platform macOS](https://img.shields.io/badge/platform-macOS-111827?style=flat-square&logo=apple)
-![Access read-only](https://img.shields.io/badge/access-read--only-15803d?style=flat-square)
+<p align="center">
+  Search Apple Mail and read messages and attachments from your terminal or an MCP client.
+</p>
 
-## TL;DR
+<p align="center">
+  <a href="https://github.com/like-a-freedom/rusty_apple_mail_mcp/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/like-a-freedom/rusty_apple_mail_mcp?logo=github&amp;color=0369a1&amp;label=release&amp;style=for-the-badge&amp;labelColor=202B3C&amp;logoColor=white"></a>
+  <a href="https://github.com/like-a-freedom/rusty_apple_mail_mcp/actions/workflows/ci.yml?query=event%3Arelease"><img alt="Release build status" src="https://img.shields.io/github/actions/workflow/status/like-a-freedom/rusty_apple_mail_mcp/ci.yml?event=release&amp;logo=githubactions&amp;label=build&amp;style=for-the-badge&amp;labelColor=202B3C&amp;logoColor=white"></a>
+  <a href="https://app.codecov.io/gh/like-a-freedom/rusty_apple_mail_mcp"><img alt="Code coverage on main" src="https://img.shields.io/codecov/c/github/like-a-freedom/rusty_apple_mail_mcp/main?logo=codecov&amp;color=0f766e&amp;style=for-the-badge&amp;labelColor=202B3C&amp;logoColor=white"></a>
+  <a href="https://github.com/like-a-freedom/homebrew-tap"><img alt="Homebrew for Apple Silicon" src="https://img.shields.io/badge/Homebrew-Apple%20Silicon-b45309?logo=homebrew&amp;style=for-the-badge&amp;labelColor=202B3C&amp;logoColor=white"></a>
+</p>
 
-Read-only MCP server for Apple Mail on macOS. Also works as a CLI tool.
+<p align="center">
+  <a href="#installation">Install</a> ·
+  <a href="#first-search">First search</a> ·
+  <a href="#connect-an-mcp-client">Connect an MCP client</a> ·
+  <a href="#reference">Reference</a> ·
+  <a href="#troubleshooting">Troubleshooting</a>
+</p>
 
-It gives an AI agent local access to Apple Mail metadata, message bodies, and attachment text. Searches run against the index, bodies and attachments load on demand from `.emlx` files, and nothing is ever written. No AppleScript, no IMAP/POP/EWS round trips.
-
-## Why this matters
-
-Apple Mail already contains the data an agent needs, but it is buried in a local SQLite index and scattered `.emlx` files.
-
-This project exposes that storage through a small, intent-driven MCP interface so an agent can:
-
-- locate messages by subject, date range, sender, participant, mailbox, or account;
-- fetch a full message including metadata, recipients, body, and attachment summary;
-- extract readable text from supported attachments;
-- operate completely **locally** and **read-only**.
-
-In practice, an agent searches and reads your mail archive without Mail.app automation. AppleScript is damn slow and throws timeouts regularly, and the network protocols add nothing you need on your own machine.
-
-## What the server can do
-
-The current tool set is intentionally compact:
-
-| Tool | What it does |
-|---|---|
-| `search_messages` | Search by subject, dates, sender, participant, account, or mailbox |
-| `list_accounts` | Discover account identifiers; set `include_mailboxes=true` for combined account+mailbox discovery |
-| `get_message` | Read one message through a bounded content window; recipients omitted by default (`include_recipients=true` to include) |
-| `get_attachment_content` | Extract readable attachment text through a bounded content window |
+The app reads the local Apple Mail index and message files on macOS.
+It cannot send, change, or delete mail.
 
 ## Installation
 
-### Homebrew on Apple Silicon
-
-Install the prebuilt macOS binary from the [Homebrew tap](https://github.com/like-a-freedom/homebrew-tap). You do not need Rust.
+On a Mac with Apple Silicon, use [Homebrew](https://brew.sh/).
 
 ```sh
 brew install like-a-freedom/tap/rusty-apple-mail-mcp
 rusty_apple_mail_mcp --version
 ```
 
-To upgrade, run `brew update` and then `brew upgrade rusty-apple-mail-mcp`.
-If you also installed the app with Cargo, use the path printed below as your MCP client's command.
+<details>
+<summary>Update with Homebrew or install from source</summary>
+
+To update the Homebrew installation, run these commands.
+
+```sh
+brew update
+brew upgrade like-a-freedom/tap/rusty-apple-mail-mcp
+```
+
+To build from source, install [Rust](https://rustup.rs/). Then run these commands.
+
+```sh
+git clone https://github.com/like-a-freedom/rusty_apple_mail_mcp.git
+cd rusty_apple_mail_mcp
+cargo install --path . --locked
+```
+
+If you have both versions, use this path for the Homebrew executable.
 
 ```sh
 echo "$(brew --prefix rusty-apple-mail-mcp)/bin/rusty_apple_mail_mcp"
 ```
 
-### Before reading mail
+</details>
 
-Open Apple Mail on macOS and let it sync at least once.
+1. Wait for Apple Mail to sync your account.
+2. Open **System Settings → Privacy & Security → Full Disk Access**.
+3. Give access only to the app that runs the command, such as Terminal or VS Code.
+4. Restart that app.
 
-> **Note: macOS Full Disk Access required**
->
-> Apple Mail's data directory (`~/Library/Mail`) is protected by macOS TCC (Transparency, Consent, and Control). The MCP server process **must** have Full Disk Access to read the Envelope Index database.
->
-> Grant Full Disk Access to the application that runs the MCP server:
->
-> 1. Open **System Settings → Privacy & Security → Full Disk Access**
-> 2. Click **+** and add the application (e.g., your terminal emulator, VS Code, Zed, Cursor)
-> 3. Ensure the toggle is enabled
->
-> Without this, the server will fail with `SQLite error: unable to open database file` even though the file exists.
+## First search
 
-### Build from source
+Find up to five messages with “invoice” in the subject.
 
-Install the Rust toolchain with `rustup` and run this command from the repository root.
-
-```bash
-cargo build --release --locked
+```sh
+rusty_apple_mail_mcp search --subject-query invoice --limit 5 --pretty
 ```
 
-### Install with Cargo
+<details>
+<summary>Example result for one matching message</summary>
 
-```bash
-cargo install --path . --locked
+```json
+{
+  "outcome": "success",
+  "messages": [
+    {
+      "id": "1",
+      "subject": "Invoice for June",
+      "from": "alice@example.com",
+      "date_sent": "2024-09-15T00:00Z",
+      "mailbox": "INBOX"
+    }
+  ],
+  "has_more": false
+}
 ```
 
-This installs the binary under the name `rusty_apple_mail_mcp`.
+</details>
 
-## Running the server
+To read a message, replace `1` with its `id` from your results.
 
-The server supports two operating modes:
-
-### MCP Mode (default)
-
-In MCP mode, the server communicates via stdin/stdout using the Model Context Protocol. This is the primary mode for integration with AI agents, Claude Code, VS Code, and other MCP-compatible clients.
-
-To start from source:
-
-```bash
-cargo run --release
+```sh
+rusty_apple_mail_mcp get-message --message-id 1 --pretty
 ```
 
-Or with the installed binary:
+## Connect an MCP client
 
-```bash
-rusty_apple_mail_mcp
+Without a subcommand, the app starts a Model Context Protocol (MCP) server over standard input and output.
+
+> [!IMPORTANT]
+> By default, the server can read all local accounts. Your client may send results to a model provider.
+> Use `--scope-account` to limit access.
+
+Get the executable path and the available account IDs.
+
+```sh
+command -v rusty_apple_mail_mcp
+rusty_apple_mail_mcp list-accounts --pretty
 ```
 
-For interactive experimentation, use the MCP Inspector:
+In VS Code, add this server to `.vscode/mcp.json`.
+Replace the sample path and `imap://account-a` with your path and exact `account_id`.
 
-```bash
-npx -y @modelcontextprotocol/inspector ./target/release/rusty_apple_mail_mcp
+```json
+{
+  "servers": {
+    "apple-mail": {
+      "type": "stdio",
+      "command": "/opt/homebrew/bin/rusty_apple_mail_mcp",
+      "args": ["--scope-account", "imap://account-a"]
+    }
+  }
+}
 ```
 
-### CLI Mode
+Start the server in your client. Try this request.
 
-In CLI mode, you can run individual commands directly from the terminal: to script mail lookups, to debug without setting up an MCP client, to pipe results into other command-line tools, or for one-off queries that do not need a long-running server.
+> List the five latest emails with “invoice” in the subject. Show only dates and subjects.
 
-#### Usage
+<details>
+<summary>Other clients and MCP tools</summary>
 
-```bash
-# Print the installed version
-rusty_apple_mail_mcp --version
+For clients that use `mcpServers`, change `servers` to `mcpServers` and omit `type`.
 
-# List all accounts
-rusty_apple_mail_mcp list-accounts
-rusty_apple_mail_mcp list-accounts --include-mailboxes
+| Task | MCP tool | CLI command |
+| --- | --- | --- |
+| List accounts and mailboxes | `list_accounts` with `include_mailboxes: true` | `list-accounts --include-mailboxes` |
+| Search the index | `search_messages` | `search` |
+| Read a message and list attachments | `get_message` | `get-message` |
+| Read attachment text | `get_attachment_content` | `get-attachment` |
 
-# Search messages
-rusty_apple_mail_mcp search --subject-query "invoice"
-rusty_apple_mail_mcp search --subject-match literal --subject-query "[OVERTIME] update"
-rusty_apple_mail_mcp search --subject-query "invoice" --include-total
-rusty_apple_mail_mcp search --sender "john@example.com" --limit 10
-rusty_apple_mail_mcp search --date-from "2024-01-01" --date-to "2024-12-31"
-rusty_apple_mail_mcp search --mailbox "INBOX" --include-body-preview
+The server supports MCP 2026-07-28 and initialization with 2025-11-25. It advertises no optional extensions.
+Check `isError` before you read `structuredContent`. Invalid arguments and missing items return guidance in `content`.
+Unknown tools, malformed calls, and infrastructure failures produce JSON-RPC errors.
 
-# Get a specific message
-rusty_apple_mail_mcp get-message --message-id "12345"
-rusty_apple_mail_mcp get-message --message-id "12345" --include-recipients
-rusty_apple_mail_mcp get-message --message-id "12345" --offset 8192 --source-revision "..."
+Each server accepts eight concurrent calls and up to 64 new calls per second.
+If the server is busy, wait one second before you retry.
 
-# Get attachment content
-rusty_apple_mail_mcp get-attachment --message-id "12345" --attachment-id "12345:0"
-rusty_apple_mail_mcp get-attachment --message-id "12345" --attachment-id "12345:0" --offset 8192 --source-revision "..."
+</details>
+
+## Reference
+
+<details>
+<summary>Search by sender, date, recipient, or mailbox</summary>
+
+```sh
+rusty_apple_mail_mcp search --sender alice@example.com --date-from 2026-01-01 --date-to 2026-01-31
+rusty_apple_mail_mcp search --participant bob@example.com --mailbox 'Sent%20Items'
+rusty_apple_mail_mcp search --subject-query '[Q3]' --subject-match literal --include-total
 ```
 
-#### Agent skills
+- Supply at least one filter. Date ranges include both dates in UTC.
+- Use `--participant` for To and CC addresses. Keep the mailbox URL encoding from `list-accounts --include-mailboxes`.
+- Subject searches normally ignore punctuation and spacing. Use `literal` to match an exact substring.
+- Use `total_matches` for the count before pagination. A page contains up to 100 messages and defaults to 20.
+- While `has_more` is true, pass `next_offset` to `--offset` with the same filters. Mail sync can change later pages.
 
-The binary serves its own usage guidance, so an agent always reads instructions that match the
-installed version. The command works without a configured mail directory.
+See the [CLI examples](skills/apple-mail-cli/references/cli-recipes.md) for more searches.
 
-```bash
-# List the bundled skills
-rusty_apple_mail_mcp skills list
+</details>
 
-# Read the skill
-rusty_apple_mail_mcp skills get apple-mail-cli
+<details>
+<summary>Read attachments and long messages</summary>
 
-# Read one reference only, or every reference at once
-rusty_apple_mail_mcp skills get apple-mail-cli --ref cli-recipes
-rusty_apple_mail_mcp skills get apple-mail-cli --full
+Use the message ID and attachment ID from `get-message`.
 
-# Machine-readable output
+```sh
+rusty_apple_mail_mcp get-attachment --message-id 1 --attachment-id '1:0' --pretty
+```
+
+If the response contains `window.next_offset`, repeat the command with `--offset` and `--source-revision`.
+Use the values from `window.next_offset` and `window.source_revision`. If the source changes, restart at offset zero.
+
+A complete window can still contain only part of the original document. Check `window.extraction_limitations`.
+For example, Excel extraction reads only `xl/worksheets/sheet1.xml`. Some formats return only metadata.
+
+</details>
+
+<details>
+<summary>Configuration and account access</summary>
+
+Start with [config.example.yaml](config.example.yaml). Save it as `~/.config/rusty_apple_mail_mcp/config.yaml`.
+The app first checks for `config.yaml` beside the executable.
+Command options override environment variables. Environment variables override YAML settings.
+
+| YAML key | Environment variable | Option | Default |
+| --- | --- | --- | --- |
+| `apple_mail_dir` | `APPLE_MAIL_DIR` | `--mail-directory` | `~/Library/Mail` |
+| `apple_mail_version` | `APPLE_MAIL_VERSION` | `--mail-version` | `V10` |
+| `apple_mail_account` | `APPLE_MAIL_ACCOUNT` | `--scope-account` | All accounts |
+| `log_level` | `APPLE_MAIL_LOG_LEVEL` | None | `warn` |
+
+Separate multiple account IDs with commas. Copy each ID exactly.
+You can also use a unique name or email address if macOS supplies account details.
+At startup, the app checks each selector against the macOS Accounts database.
+An unknown or ambiguous selector stops startup. Omit the account key for unrestricted access.
+
+`--scope-account` applies to every tool. The older top-level `--account` option has the same effect.
+`search --account` narrows one search within that scope.
+`RUST_LOG` overrides the log level.
+
+</details>
+
+<details>
+<summary>Agent instructions and scripts</summary>
+
+The executable includes the [Apple Mail CLI skill](skills/apple-mail-cli/SKILL.md).
+
+```sh
 rusty_apple_mail_mcp skills list --json
+rusty_apple_mail_mcp skills get apple-mail-cli --full
 ```
 
-`skills get` prints markdown, so the output can be piped straight into a context window. `--json`
-wraps the same documents in an envelope with `name`, `description`, and `documents`. An unknown skill
-name exits `2` with the structured error envelope on stderr.
+On success, mail commands write one JSON document to standard output.
+On failure, read `error_kind` and `guidance` from the last line of standard error.
+See the [exit codes and error handling guide](skills/apple-mail-cli/references/process-contract.md).
 
-#### CLI Configuration
+</details>
 
-CLI mode supports the same configuration options as MCP mode:
+## Troubleshooting
 
-| Option | Env Variable | Description |
-|---|---|---|
-| `--mail-directory` | `APPLE_MAIL_DIR` | Mail data directory (default: `~/Library/Mail`) |
-| `--mail-version` | `APPLE_MAIL_VERSION` | Envelope Index version (default: `V10`) |
-| `--scope-account` | `APPLE_MAIL_ACCOUNT` | Startup Scope selector(s); comma-separated account names, emails, or IDs (see [Account scoping](#account-scoping)). The legacy top-level `--account` spelling is a compatibility alias; `search --account` remains a per-call Filter. |
+<details>
+<summary>Mail access, empty results, and incomplete content</summary>
 
-Example:
+| Symptom | Action |
+| --- | --- |
+| The app cannot open the database | Check Full Disk Access for the app that starts the process. Check the Mail directory and version. |
+| An account ID fails at startup | Check the exact ID and access to `~/Library/Accounts/Accounts4.sqlite`. Keep the account restriction in place. |
+| `config_error` | Check both configuration paths for invalid YAML, unknown keys, or a blank or null account selector. |
+| `database_locked` | Wait for Mail to finish syncing. Retry the command. |
+| `not_found` | Check the account and filters. Start at offset zero. |
+| `partial` | Check for a continuation offset or an extraction limitation. Open the message in Mail to download missing content. |
 
-```bash
-rusty_apple_mail_mcp --mail-directory ~/Library/Mail --mail-version V10 search --subject-query "meeting"
-```
+If Mail replaces the index, restart the MCP server after sync.
+Never delete, rename, or repair the Mail database or its journal files.
 
-Or with environment variables:
-
-```bash
-export APPLE_MAIL_DIR="$HOME/Library/Mail"
-export APPLE_MAIL_VERSION="V10"
-rusty_apple_mail_mcp list-accounts
-```
-
-#### CLI vs MCP: Key Differences
-
-| Feature | MCP Mode | CLI Mode |
-|---|---|---|
-| **Protocol** | stdin/stdout (MCP) | Direct command execution |
-| **Use case** | AI agents, IDE integration | Scripting, debugging, one-off queries |
-| **Persistent process** | Yes | No (per-command spawn) |
-| **Output format** | JSON-RPC messages | Compact JSON by default; `--pretty` opts into formatted JSON |
-| **Real-time streaming** | Yes | No (batch output) |
-| **Error handling** | Tool errors and JSON-RPC errors | Exit codes + stderr |
-
-#### When to Use Each Mode
-
-**Use MCP mode when:**
-- Integrating with Claude Code, VS Code, or other MCP clients
-- Building AI-powered workflows that need to make multiple queries
-- You need a persistent server process
-- Your client already speaks MCP
-
-**Use CLI mode when:**
-- Writing shell scripts or automation
-- Quick debugging and testing
-- Piping results to other tools (`jq`, `grep`, etc.)
-- Making single queries without overhead of starting a server
-- Running from cron jobs or CI/CD pipelines
-
-Example CLI pipeline:
-
-```bash
-# Find all messages from sender, extract subjects, save to file
-rusty_apple_mail_mcp search --sender "boss@company.com" | \
-  jq -r '.messages[].subject' > ~/meeting-subjects.txt
-
-# Count messages from last month
-rusty_apple_mail_mcp search --date-from "2024-12-01" --date-to "2024-12-31" | \
-  jq '.messages | length'
-```
-
-## Configuration
-
-The server supports configuration via **environment variables**, **CLI flags**, and a **YAML config file**. Values are resolved with this priority chain:
-
-```
-CLI flags > environment variables > config.yaml > defaults
-```
-
-### Config file locations
-
-The server looks for `config.yaml` in two locations (first found wins):
-
-1. Next to the binary, in the same directory as the executable
-2. The home config at `~/.config/rusty_apple_mail_mcp/config.yaml`
-
-An unreadable file, invalid YAML or unknown key stops startup with exit 5. This prevents a broken
-account allowlist from silently granting access to all accounts. Omit `apple_mail_account` for
-unrestricted access. An explicit null or blank value is invalid.
-
-Copy `config.example.yaml` to one of these locations and fill in your values:
-
-```bash
-cp config.example.yaml ~/.config/rusty_apple_mail_mcp/config.yaml
-```
-
-### Configuration fields
-
-| Config Key | Env Variable | CLI Flag | Default | Description |
-|---|---|---|---|---|
-| `apple_mail_dir` | `APPLE_MAIL_DIR` | `--mail-directory` | `~/Library/Mail` | Root folder of the Mail data |
-| `apple_mail_version` | `APPLE_MAIL_VERSION` | `--mail-version` | `V10` | Envelope Index version subdirectory |
-| `apple_mail_account` | `APPLE_MAIL_ACCOUNT` | `--scope-account` | unset | Startup Scope selector(s); legacy top-level `--account` remains a compatibility alias |
-| `log_level` | `APPLE_MAIL_LOG_LEVEL` | none | `warn` | Log level; `RUST_LOG` takes precedence |
-
-### Priority chain examples
-
-```yaml
-# ~/.config/rusty_apple_mail_mcp/config.yaml
-apple_mail_dir: "~/Library/Mail"
-apple_mail_version: "V10"
-apple_mail_account: "Work Email"
-log_level: "info"
-```
-
-```bash
-# Environment variables override config.yaml
-export APPLE_MAIL_VERSION="V9"
-
-# CLI flags override everything
-rusty_apple_mail_mcp --mail-version V8 search --subject-query "invoice"
-```
-
-### Security note
-
-`config.yaml` may contain account selectors and other configuration. It is added to `.gitignore` to prevent accidental commits. Never commit real configuration to version control.
-
-### `RUST_LOG` values
-
-The server reads `RUST_LOG` through `tracing_subscriber::EnvFilter`, so it accepts the usual Rust tracing filter syntax.
-
-Common values:
-
-- `error`: only errors
-- `warn`: warnings and errors
-- `info`: startup and high-level operational logs
-- `debug`: includes per-request debug logs
-- `trace`: very verbose tracing
-- `off`: disables logging
-
-You can also scope logs per module/crate:
-
-- `rusty_apple_mail_mcp=debug`
-- `rusty_apple_mail_mcp=trace,rusqlite=warn`
-- `info,rmcp=warn`
-
-Search debug logs report the number of returned rows and whether another page exists.
-MCP tool completion logs record the tool, outcome and elapsed time.
-
-### Account scoping
-
-If `APPLE_MAIL_ACCOUNT` is set, the server resolves each selector through macOS `~/Library/Accounts/Accounts4.sqlite` and then restricts **all** tools to the matched Mail account IDs.
-
-#### Discovering account selectors
-
-Run `list_accounts` to discover canonical IDs. Names and email addresses appear only when account metadata is available. The per-search account filter accepts an ID even without that metadata.
-
-```bash
-rusty_apple_mail_mcp list-accounts
-```
-
-Example output:
-
-```json
-{
-  "accounts": [
-    {
-      "account_id": "ews://EXAMPLE-EXCHANGE-ID",
-      "account_type": "ews",
-      "account_name": "Exchange",
-      "email": "work@example.com",
-      "mailbox_count": 10,
-      "message_count": 1000
-    },
-    {
-      "account_id": "imap://EXAMPLE-IMAP-ID",
-      "account_type": "imap",
-      "email": "personal@example.com",
-      "mailbox_count": 20,
-      "message_count": 2000
-    }
-  ]
-}
-```
-
-Use `account_name`, `email`, or `account_id` as selectors.
-
-#### Selector format
-
-| Selector type | Example | When to use |
-|---|---|---|
-| Account name | `Exchange` | Human-friendly, from macOS Accounts settings |
-| Email address | `user@example.com` | Unique, works across protocols |
-| Account ID | `ews://UUID` | Always available in `list_accounts` output |
-
-Multiple selectors are comma-separated:
-
-```bash
-APPLE_MAIL_ACCOUNT="Exchange,personal@example.com"
-```
-
-#### How matching works
-
-- Matching is case-insensitive and trims whitespace.
-- Startup fails fast if a selector matches zero accounts (typo) or multiple accounts (ambiguous).
-- Accounts that macOS Accounts settings does not register cannot be selected by name or email. Use their `account_id` instead.
-
-## VS Code integration
-
-Example minimum `.vscode/mcp.json` configuration:
-
-```json
-{
-    "servers": {
-        "mail_mcp": {
-            "command": "rusty_apple_mail_mcp",
-            "args": [],
-            "env": {
-                "APPLE_MAIL_DIR": "/Users/your-user/Library/Mail",
-                "APPLE_MAIL_VERSION": "V10",
-                "APPLE_MAIL_ACCOUNT": "Work Email",
-                "RUST_LOG": "warn"
-            }
-        }
-    }
-}
-```
-
-## Usage
-
-Typical usage pattern:
-
-1. Call `list_accounts` (optionally with `include_mailboxes=true`) to discover accounts and mailboxes.
-2. Use `search_messages` to build a shortlist of candidates.
-3. Call `get_message` to fetch the full message you care about.
-4. Use `get_attachment_content` when you need the text of a particular attachment.
-
-### MCP contract
-
-The stdio server supports MCP 2026-07-28 discovery and direct requests with per-request metadata.
-Legacy clients can still initialize with 2025-11-25. The server advertises four read-only tools.
-The CLI skill is bundled separately. No optional MCP extensions are advertised.
-
-Check `isError` first. Invalid tool arguments and missing requested messages or attachments return
-`isError: true` with guidance in `content`. Unknown tools, malformed calls and infrastructure failures
-use JSON-RPC errors. Each server admits up to eight concurrent tool calls and 64 starts per second.
-Retry a busy response after one second.
-
-Use `has_more` and `next_offset` with unchanged filters for live search pages.
-`include_total` counts matching rows in the same SQLite snapshot as that page. Sync can change later pages.
-For bodies and attachments, a complete window means all available text was delivered.
-Check extraction limitations separately, including XLSX coverage of only `xl/worksheets/sheet1.xml`.
-PowerPoint extraction follows the slide list in presentation order and skips unreferenced files.
-The combined XML read budget for a presentation is 32 MiB.
-
-### Token efficiency
-
-The server is optimized to minimize token consumption:
-
-- Routing hints live in `ServerInfo.instructions`, which loads once, instead of repeating them per tool on every request.
-- HTML-only bodies are rendered as `markdown_html`. Use the returned `next_offset` and `source_revision` together for the next window.
-- Completed payloads carry an explicit `outcome` (`success`, `partial`, or `not_found`), while protocol errors stay native errors.
-- `get_message` skips To/CC lists unless `include_recipients=true`.
-- Dates are compact ISO 8601 without seconds (`2024-09-15T00:00Z`).
-- `has_body` is gone: it was always true for indexed messages, so it only wasted tokens.
-
-### Sample search request
-
-```json
-{
-    "subject_query": "invoice",
-    "account": "imap://ACCOUNT-ID",
-    "limit": 10
-}
-```
-
-`limit` must be 1–100 (default 20). `subject_query` is matched as tokens by default (punctuation
-and spacing ignored); set `"subject_match": "literal"` to match the query as one exact substring —
-useful for bracketed or `%`/`_`-bearing subjects. Set `"include_total": true` (CLI `--include-total`)
-to add `total_matches`, the exact number of matching index rows for the same filters before
-pagination; ordinary Pages omit it and run no count. Continue a traversal with the `next_offset`
-returned while `has_more` is true; a closed Page omits `next_offset` entirely. Rows that share a
-receive time page in descending row ID order, so an unchanged index yields the same Pages on every
-run. A `not_found` at a nonzero offset means the Page has no rows there: restart at offset 0 with the
-same filters rather than broadening.
-
-### Sample message retrieval
-
-```json
-{
-    "message_id": "12345",
-    "include_body": true,
-    "include_attachments_summary": true,
-    "include_recipients": false,
-    "offset": 0,
-    "limit": 8192
-}
-```
-
-`include_recipients` defaults to `false`. Set it to `true` when you need the To/CC lists, which saves tokens on corporate mail with 50+ recipients. If a response returns `outcome: "partial"`, continue with the returned `window.next_offset` and `window.source_revision`.
-
-### Combined account + mailbox discovery
-
-Use `include_mailboxes=true` to get accounts with their mailboxes grouped in a single call:
-
-```json
-{
-    "include_mailboxes": true
-}
-```
-
-This returns accounts with their mailboxes grouped, saving one round-trip.
-
-## How it works
-
-The server draws from two local sources:
-
-- The **Envelope Index**, the SQLite database Apple Mail uses as a metadata index and relationship store
-- The `.emlx` files, which hold the canonical bodies and attachments for individual messages
-
-Search queries hit the lightweight index, keeping them fast; bodies and attachments are loaded on-demand from the `.emlx` files.
-
-## Development
-
-Handy commands while working on the codebase:
-
-```bash
-cargo fmt --all -- --check
-cargo clippy --all-targets --all-features -- -D warnings
-cargo test
-cargo doc --no-deps
-```
-
-## Limitations
-
-- macOS only
-- read-only access only
-- stdio transport only
-- requires Apple Mail storage to be present on disk
-- some binary attachment formats may yield metadata instead of extracted text
+</details>
